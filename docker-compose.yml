@@ -8,7 +8,7 @@ services:
     ports:
       - "8080:8080"
     environment:
-      # 不設就不需要密碼;對外開放時一定要設
+      # 第一次啟動時 admin 的密碼;不設就隨機產生,到容器日誌裡找
       SWIPE_PASSWORD: ""
     volumes:
       # 左邊換成要整理的父資料夾,底下所有子資料夾都會被掃描

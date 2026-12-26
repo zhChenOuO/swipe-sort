@@ -31,6 +31,7 @@ async function api(path, body) {
   };
   const r = await fetch(path, opts);
   const data = await r.json().catch(() => ({}));
+  if (r.status === 401) location.reload(); // 登入過期,重新載入會看到登入頁
   if (!r.ok) throw new Error(data.error || `HTTP ${r.status}`);
   return data;
 }
@@ -775,7 +776,7 @@ $("move-cancel").onclick = () => $("move-dialog").close();
 $("move-dialog").onclick = (e) => { if (e.target === $("move-dialog")) $("move-dialog").close(); };
 
 document.addEventListener("keydown", (e) => {
-  if (!$("trash-view").hidden || $("move-dialog").open || e.metaKey || e.ctrlKey) return;
+  if (!$("trash-view").hidden || document.querySelector("dialog[open]") || e.metaKey || e.ctrlKey) return;
   if (browsing()) {
     if (e.key === "ArrowLeft" || e.key === "ArrowUp") { e.preventDefault(); browseGo(-1); }
     else if (e.key === "ArrowRight" || e.key === "ArrowDown") { e.preventDefault(); browseGo(1); }
@@ -794,6 +795,84 @@ document.addEventListener("keydown", (e) => {
     if (v) { e.preventDefault(); v.paused ? v.play().catch(() => {}) : v.pause(); }
   }
 });
+
+// ---------- 帳號 ----------
+
+let me = null;
+
+function accountMsg(msg, bad = false) {
+  $("account-msg").textContent = msg;
+  $("account-msg").classList.toggle("bad", bad);
+}
+
+// 執行帳號操作,把結果顯示在對話框裡(toast 會擋在對話框後面)
+async function accountDo(path, body, done) {
+  accountMsg("處理中…");
+  try {
+    await api(path, body);
+    if (me.admin) await loadUsers();
+    accountMsg(done);
+    return true;
+  } catch (e) { accountMsg(e.message, true); return false; }
+}
+
+async function loadUsers() {
+  const { users } = await api("/api/users");
+  $("user-list").replaceChildren(...users.map((u) => {
+    const row = document.createElement("div");
+    row.className = "user-row";
+    const name = document.createElement("span");
+    name.className = "n";
+    name.textContent = u.username + (u.admin ? "（管理員）" : "");
+    row.append(name);
+    if (!u.admin) {
+      const btn = (label, cls, fn) => {
+        const b = document.createElement("button");
+        b.type = "button";
+        b.className = `chip ${cls}`;
+        b.textContent = label;
+        b.onclick = fn;
+        row.append(b);
+      };
+      btn("重設密碼", "", () => {
+        const password = prompt(`輸入「${u.username}」的新密碼（至少 8 個字元）`);
+        if (password) accountDo("/api/users/password", { username: u.username, password }, `已重設「${u.username}」的密碼`);
+      });
+      btn("刪除", "danger", () => {
+        if (confirm(`刪除使用者「${u.username}」？`)) accountDo("/api/users/delete", { username: u.username }, `已刪除「${u.username}」`);
+      });
+    }
+    return row;
+  }));
+}
+
+$("account-btn").onclick = () => {
+  if (!me) return;
+  accountMsg("");
+  $("account-dialog").showModal();
+  if (me.admin) loadUsers().catch((e) => accountMsg(e.message, true));
+};
+$("account-close").onclick = () => $("account-dialog").close();
+$("logout-btn").onclick = async () => {
+  try { await api("/api/logout", {}); location.reload(); } catch (e) { accountMsg(e.message, true); }
+};
+$("password-form").onsubmit = async (e) => {
+  e.preventDefault();
+  const form = e.target;
+  if (await accountDo("/api/password", Object.fromEntries(new FormData(form)), "已更改密碼，其他裝置要重新登入")) form.reset();
+};
+$("user-form").onsubmit = async (e) => {
+  e.preventDefault();
+  const form = e.target;
+  const body = Object.fromEntries(new FormData(form));
+  if (await accountDo("/api/users", body, `已新增「${body.username}」`)) form.reset();
+};
+
+api("/api/me").then((u) => {
+  me = u;
+  $("account-name").textContent = $("account-title").textContent = u.username;
+  $("users-section").hidden = !u.admin;
+}).catch(() => {});
 
 // iOS Safari 不理會 user-scalable=no,兩指縮放要在這裡擋
 document.addEventListener("gesturestart", (e) => e.preventDefault());

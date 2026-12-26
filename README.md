@@ -31,6 +31,7 @@
 - **預覽圖**：大圖會先縮小再傳，支援 HEIC，並依照 EXIF 自動轉正
 - **影片**：MP4、MOV、WebM 直接播放。AVI、MKV、WMV、MTS 等瀏覽器不能播的格式，會用 ffmpeg 轉成 H.264 MP4 預覽版（有 NVIDIA 顯卡時用 NVENC），原檔不動
 - **進度會保存**：每個決定都會立刻寫進 SQLite，重新整理、換裝置或重開機都能接著做
+- **帳號登入**：第一次啟動時會建立 `admin` 並輸出隨機密碼。admin 可以在網頁上新增使用者
 - **自動略過系統檔**：隱藏檔、macOS 的 `._*`，以及 Synology 的 `@eaDir`、`#recycle`、`#snapshot`
 
 ## 需要的環境
@@ -51,7 +52,15 @@ python3 -m venv .venv
 .venv/bin/python -m swipesort --root /path/to/photos --port 8090
 ```
 
-用瀏覽器打開 `http://localhost:8090`。
+第一次啟動時，終端機會輸出管理員的帳號和隨機密碼：
+
+```
+swipe-sort: 管理員帳號: admin
+swipe-sort: 管理員密碼: <隨機密碼>
+swipe-sort: 密碼只會顯示這一次,登入後請更改
+```
+
+用瀏覽器打開 `http://localhost:8090`，用這組帳號登入。
 
 `--root` 可以是本機資料夾，也可以是已經掛載的 NAS（SMB 或 NFS）。建議在**跟 NAS 同一個區網、效能較好的機器**上執行，掃描和產生預覽都會快很多，遠端只需要傳縮小過的預覽圖。
 
@@ -65,10 +74,26 @@ python3 -m venv .venv
 | `SWIPE_DATA` | `--data` | `./data` | 資料庫（`swipe.db`）和預覽快取（`cache/`）放的位置 |
 | `SWIPE_HOST` | `--host` | `0.0.0.0` | 監聽位址，只給本機用的話設成 `127.0.0.1` |
 | `SWIPE_PORT` | `--port` | `8080` | |
-| `SWIPE_PASSWORD` | | （空） | 有設定時會啟用 HTTP Basic 認證，帳號隨便填 |
+| `SWIPE_PASSWORD` | | （空） | 第一次啟動時 `admin` 的密碼，不設就隨機產生。已經有 `users.json` 之後就不會再讀取 |
+| | `--reset-admin` | | 重設 `admin` 的密碼，輸出新密碼後結束 |
 | `SWIPE_VIDEO_SECONDS` | | `600` | 影片預覽只轉前面幾秒 |
 | `SWIPE_TRANSCODE_JOBS` | | `2` | 同時最多轉幾支影片 |
 | `SWIPE_LOG` | | （空） | 設定任意值就會印出每個 HTTP 請求 |
+
+## 帳號
+
+按左側資料夾選單最下面的 👤，可以更改密碼或登出。用 admin 登入時，還可以新增使用者、刪除使用者和重設使用者的密碼。
+
+- **所有使用者共用同一份進度和垃圾桶。** 一般使用者除了不能管理帳號，其他操作都跟 admin 一樣，包括永久刪除
+- 登入後 30 天內不用再輸入密碼。更改密碼會登出這個帳號的其他裝置
+- 同一個 IP 在 1 分鐘內失敗 5 次，就要等 1 分鐘才能再試
+- 忘記 admin 密碼時，先停止服務，執行下面的指令，再重新啟動。其他使用者不受影響
+
+```sh
+.venv/bin/python -m swipesort --data ./data --reset-admin
+```
+
+**從舊版升級**：舊版沒有設定密碼時不用登入，新版一律要登入。HTTP Basic 認證已經移除。如果原本有設定 `SWIPE_PASSWORD`，用 `admin` 加上原本的密碼登入。
 
 ## 部署
 
@@ -93,7 +118,7 @@ WantedBy=default.target
 ```sh
 systemctl --user daemon-reload
 systemctl --user enable --now swipe-sort
-journalctl --user -u swipe-sort -f
+journalctl --user -u swipe-sort -f   # 第一次啟動時，admin 的密碼會出現在這裡
 ```
 
 如果要在沒登入時也繼續執行，記得執行 `loginctl enable-linger $USER`。
@@ -113,9 +138,9 @@ sudo systemctl daemon-reload && sudo mount ~/nas
 2. 修改 `docker-compose.yml`：
    - `volumes` 的 `/volume1/photo` 改成要整理的父資料夾
    - `user` 改成對這個資料夾有讀寫權限的帳號 `uid:gid`（SSH 進 NAS 執行 `id <帳號>` 查詢）
-   - 如果要從外網連，記得設定 `SWIPE_PASSWORD`
 3. 在 Container Manager → 專案 → 新增，選這個資料夾，然後建置並啟動
-4. 用瀏覽器打開 `http://<NAS IP>:8080`
+4. 在容器的日誌裡找到 `admin` 的密碼（或執行 `docker logs swipe-sort`）
+5. 用瀏覽器打開 `http://<NAS IP>:8080`
 
 映像檔裡已經包含 ffmpeg，但容器裡沒有 GPU，所以影片轉檔會用 CPU。NAS 的 CPU 通常比較弱，轉 HEVC 會很慢。
 
@@ -136,6 +161,8 @@ sudo systemctl daemon-reload && sudo mount ~/nas
 ```
 data/
 ├── swipe.db          # 所有決定（SQLite）
+├── users.json        # 使用者，密碼只存 scrypt 雜湊（權限 600）
+├── sessions.json     # 登入狀態，刪掉後所有人要重新登入（權限 600）
 └── cache/
     ├── xx/*.jpg      # 圖片預覽、影片縮圖
     └── video/xx/*.mp4  # 影片轉檔後的預覽版
@@ -172,17 +199,26 @@ sqlite3 data/swipe.db "SELECT path, decision, datetime(at, 'unixepoch', 'localti
 
 ## 注意事項
 
-- **沒有設定密碼時，任何能連到這個連接埠的人，都能看到所有照片，也能刪除檔案。** 如果不是只在自己的區網裡用，請設定 `SWIPE_PASSWORD`，或者只監聽 `127.0.0.1` 再搭配 SSH 隧道。這裡的認證只是 HTTP Basic，要開放到外網的話，請在前面加一層 HTTPS 反向代理
+- **連線本身沒有加密。** 要開放到外網的話，請在前面加一層 HTTPS 反向代理，並傳送 `X-Forwarded-Proto: https`，登入 cookie 才會加上 `Secure`。或者只監聽 `127.0.0.1` 再搭配 SSH 隧道
+- 隨機密碼會留在日誌裡，第一次登入後請更改
 - 決定是用相對路徑記錄的。如果在外部把檔案改名或搬走，按 ⟳ 重新掃描後，會被當成新檔案
 - 如果手機或電腦有自動備份到 NAS 的資料夾，在這些資料夾裡刪除或搬移檔案，備份程式可能會重新上傳
 - 搬到新建的資料夾後再還原，那個空資料夾會留著，不會自動刪除
 
 ## API
 
-所有路徑都是相對於 `--root`，使用 `/` 分隔。
+所有路徑都是相對於 `--root`，使用 `/` 分隔。除了 `/api/login`，都需要登入後的 cookie。POST 的 `Content-Type` 必須是 `application/json`。
 
 | 方法 | 路徑 | 說明 |
 |---|---|---|
+| POST | `/api/login` | `{username, password}`，成功時設定 cookie |
+| POST | `/api/logout` | 登出 |
+| GET | `/api/me` | 目前的使用者 |
+| POST | `/api/password` | `{old, new}`，更改自己的密碼 |
+| GET | `/api/users` | 使用者清單（限 admin） |
+| POST | `/api/users` | `{username, password}`，新增使用者（限 admin） |
+| POST | `/api/users/delete` | `{username}`（限 admin） |
+| POST | `/api/users/password` | `{username, password}`，重設密碼（限 admin） |
 | GET | `/api/folders` | 資料夾清單和統計 |
 | GET | `/api/queue?folder=&after=&limit=` | 待處理的檔案，依路徑排序。`after` 是分頁游標 |
 | GET | `/api/preview?path=&size=&trash=1` | JPEG 預覽圖，影片會回傳縮圖 |
@@ -203,6 +239,7 @@ sqlite3 data/swipe.db "SELECT path, decision, datetime(at, 'unixepoch', 'localti
 ```
 swipesort/
 ├── core.py        # 掃描、決定、垃圾桶、還原（不碰 HTTP）
+├── auth.py        # 使用者、密碼雜湊、登入狀態（不碰 HTTP）
 ├── server.py      # 標準函式庫的 HTTP 伺服器和 API
 ├── preview.py     # 圖片預覽、影片縮圖
 ├── transcode.py   # ffmpeg 影片轉檔

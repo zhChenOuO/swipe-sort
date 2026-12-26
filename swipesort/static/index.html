@@ -21,7 +21,9 @@
 </header>
 
 <div id="layout">
-<aside id="sidebar" aria-label="資料夾"><div id="tree"></div></aside>
+<aside id="sidebar" aria-label="資料夾"><div id="tree"></div>
+  <button id="account-btn" type="button" title="帳號">👤 <span id="account-name"></span></button>
+</aside>
 <div id="backdrop"></div>
 <div id="content">
 <main id="sort-view">
@@ -68,6 +70,34 @@
   </div>
   <input id="move-filter" type="text" placeholder="篩選，或輸入新資料夾路徑（例如 Photos/精選）" autocomplete="off" autocapitalize="off" spellcheck="false">
   <div id="move-list"></div>
+</dialog>
+
+<dialog id="account-dialog">
+  <div class="move-top">
+    <strong>👤 <span id="account-title"></span></strong>
+    <span class="spacer"></span>
+    <button id="logout-btn" type="button" class="chip danger">登出</button>
+    <button id="account-close" type="button" class="chip">關閉</button>
+  </div>
+  <div class="account-body">
+    <form id="password-form" class="fields">
+      <div class="move-head">更改密碼</div>
+      <input name="old" type="password" placeholder="目前的密碼" aria-label="目前的密碼" autocomplete="current-password" required>
+      <input name="new" type="password" placeholder="新密碼（至少 8 個字元）" aria-label="新密碼" autocomplete="new-password" minlength="8" required>
+      <button class="chip">更改密碼</button>
+    </form>
+    <section id="users-section" hidden>
+      <div class="move-head">使用者</div>
+      <div id="user-list"></div>
+      <form id="user-form" class="fields">
+        <div class="move-head">新增使用者</div>
+        <input name="username" type="text" placeholder="帳號" aria-label="帳號" maxlength="32" autocomplete="off" autocapitalize="off" spellcheck="false" required>
+        <input name="password" type="password" placeholder="密碼（至少 8 個字元）" aria-label="密碼" autocomplete="new-password" minlength="8" required>
+        <button class="chip">新增使用者</button>
+      </form>
+    </section>
+    <p id="account-msg" role="status"></p>
+  </div>
 </dialog>
 
 <div id="toast" hidden></div>

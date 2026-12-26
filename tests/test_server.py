@@ -7,6 +7,7 @@ import urllib.request
 from http.server import ThreadingHTTPServer
 from pathlib import Path
 
+from swipesort.auth import Auth
 from swipesort.core import Library
 from swipesort.server import App, make_handler
 
@@ -20,10 +21,13 @@ class ServerTest(unittest.TestCase):
         (root / "sub/v.mp4").write_bytes(bytes(range(256)) * 4)
         (root / "x.gif").write_bytes(b"GIF89a")
         self.lib = Library(root, base / "swipe.db")
-        self.app = App(self.lib, base, None)
+        self.cookie = None
+        self.app = App(self.lib, base, Auth(base))
         self.srv = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(self.app))
         threading.Thread(target=self.srv.serve_forever, daemon=True).start()
         self.base = f"http://127.0.0.1:{self.srv.server_address[1]}"
+        self.admin_password = self.app.auth.ensure_admin()
+        self.cookie = self.login("admin", self.admin_password)
 
     def tearDown(self):
         self.srv.shutdown()
@@ -34,13 +38,27 @@ class ServerTest(unittest.TestCase):
     def req(self, path, body=None, headers=None):
         data = None if body is None else json.dumps(body).encode()
         r = urllib.request.Request(self.base + path, data=data, headers=headers or {})
-        if data is not None:
+        if self.cookie:
+            r.add_header("Cookie", self.cookie)
+        if data is not None and not r.has_header("Content-type"):
             r.add_header("Content-Type", "application/json")
         return urllib.request.urlopen(r)
 
     def get_json(self, path, body=None):
         with self.req(path, body) as r:
             return json.loads(r.read())
+
+    def login(self, username, password):
+        with self.req("/api/login", {"username": username, "password": password}) as r:
+            cookie = r.headers["Set-Cookie"]
+        self.assertIn("HttpOnly", cookie)
+        self.assertIn("SameSite=Lax", cookie)
+        return cookie.split(";")[0]
+
+    def assert_status(self, status, *args, **kw):
+        with self.assertRaises(urllib.error.HTTPError) as cm:
+            self.req(*args, **kw)
+        self.assertEqual(cm.exception.code, status)
 
     def test_index_and_static(self):
         with self.req("/") as r:
@@ -72,13 +90,55 @@ class ServerTest(unittest.TestCase):
         with self.req("/api/file?path=sub/v.mp4", headers={"Range": "bytes=-4"}) as r:
             self.assertEqual(r.read(), bytes(range(252, 256)))
 
-    def test_password(self):
-        self.app.password = "pw"
-        with self.assertRaises(urllib.error.HTTPError) as cm:
-            self.req("/api/queue")
-        self.assertEqual(cm.exception.code, 401)
-        with self.req("/api/queue", headers={"Authorization": "Basic dTpwdw=="}) as r:
-            self.assertEqual(r.status, 200)
+    def test_login_required(self):
+        self.cookie = None
+        for path in ("/api/me", "/api/queue", "/api/file?path=x.gif", "/api/preview?path=x.gif", "/api/users"):
+            self.assert_status(401, path)
+        self.assert_status(401, "/api/decide", {"path": "x.gif", "decision": "trash"})
+        self.assert_status(401, "/api/users", {"username": "bob", "password": "bob-password"})
+        with self.req("/") as r:
+            self.assertIn(b"login-form", r.read())
+        self.cookie = "swipe_session=wrong"
+        self.assert_status(401, "/api/queue")
+
+    def test_users(self):
+        self.assertEqual(self.get_json("/api/me"), {"username": "admin", "admin": True})
+        self.get_json("/api/users", {"username": "bob", "password": "bob-password"})
+        self.assert_status(409, "/api/users", {"username": "bob", "password": "bob-password"})
+        self.assert_status(400, "/api/users", {"username": "../x", "password": "bob-password"})
+        self.assert_status(400, "/api/users", {"username": "eve", "password": "short"})
+        self.assert_status(409, "/api/users/delete", {"username": "admin"})
+        admin = self.cookie
+        self.cookie = bob = self.login("bob", "bob-password")
+        self.get_json("/api/queue")
+        self.assert_status(403, "/api/users")
+        for path in ("/api/users", "/api/users/delete", "/api/users/password"):
+            self.assert_status(403, path, {"username": "admin", "password": "new-password"})
+        self.cookie = admin
+        self.get_json("/api/users/delete", {"username": "bob"})
+        self.cookie = bob
+        self.assert_status(401, "/api/queue")
+
+    def test_change_password_and_logout(self):
+        other = self.login("admin", self.admin_password)
+        self.assert_status(403, "/api/password", {"old": "wrong", "new": "new-password"})
+        self.get_json("/api/password", {"old": self.admin_password, "new": "new-password"})
+        self.get_json("/api/queue")  # 目前的裝置維持登入
+        mine, self.cookie = self.cookie, other
+        self.assert_status(401, "/api/queue")
+        self.assert_status(401, "/api/login", {"username": "admin", "password": self.admin_password})
+        self.cookie = mine
+        self.get_json("/api/logout", {})
+        self.assert_status(401, "/api/queue")
+
+    def test_login_throttle(self):
+        for _ in range(5):
+            self.assert_status(401, "/api/login", {"username": "nobody", "password": "x"})
+        self.assert_status(429, "/api/login", {"username": "admin", "password": self.admin_password})
+
+    def test_post_requires_json(self):
+        self.assert_status(415, "/api/undo", {}, headers={"Content-type": "text/plain"})
+        self.assert_status(400, "/api/undo", [])
 
 
 if __name__ == "__main__":

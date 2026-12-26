@@ -3,8 +3,6 @@
 from __future__ import annotations
 
 import argparse
-import base64
-import hmac
 import json
 import mimetypes
 import os
@@ -12,16 +10,20 @@ import re
 import sys
 import threading
 from http import HTTPStatus
+from http.cookies import CookieError, SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
+from .auth import ADMIN, SESSION_SECONDS, Auth, AuthError
 from .core import Library, SwipeError, media_kind
 from . import transcode
 from .preview import preview
 
 STATIC = Path(__file__).parent / "static"
 CHUNK = 1 << 20
+MAX_BODY = 1 << 20
+COOKIE = "swipe_session"
 for ext, mime in {".heic": "image/heic", ".heif": "image/heif", ".mkv": "video/x-matroska",
                   ".mts": "video/mp2t", ".m2ts": "video/mp2t", ".webp": "image/webp",
                   ".avif": "image/avif", ".m4v": "video/mp4"}.items():
@@ -29,10 +31,10 @@ for ext, mime in {".heic": "image/heic", ".heif": "image/heif", ".mkv": "video/x
 
 
 class App:
-    def __init__(self, lib: Library, data_dir: Path, password: str | None):
+    def __init__(self, lib: Library, data_dir: Path, auth: Auth):
         self.lib = lib
         self.cache_dir = data_dir / "cache"
-        self.password = password
+        self.auth = auth
         self.scanning = threading.Lock()
 
 
@@ -47,12 +49,14 @@ def make_handler(app: App):
 
         # ---------- 回應 ----------
 
-        def _json(self, obj, status=HTTPStatus.OK):
+        def _json(self, obj, status=HTTPStatus.OK, cookie: str | None = None):
             body = json.dumps(obj, ensure_ascii=False).encode()
             self.send_response(status)
             self.send_header("Content-Type", "application/json; charset=utf-8")
             self.send_header("Content-Length", str(len(body)))
             self.send_header("Cache-Control", "no-store")
+            if cookie:
+                self.send_header("Set-Cookie", cookie)
             self.end_headers()
             self.wfile.write(body)
 
@@ -103,23 +107,68 @@ def make_handler(app: App):
 
         # ---------- 認證 ----------
 
-        def _authorized(self) -> bool:
-            if not app.password:
-                return True
-            h = self.headers.get("Authorization", "")
-            if h.startswith("Basic "):
-                try:
-                    _, _, pw = base64.b64decode(h[6:]).decode().partition(":")
-                except ValueError:
-                    return False
-                return hmac.compare_digest(pw, app.password)
-            return False
+        def _token(self) -> str | None:
+            try:
+                c = SimpleCookie(self.headers.get("Cookie", "")).get(COOKIE)
+            except CookieError:
+                return None
+            return c.value if c else None
 
-        def _challenge(self):
-            self.send_response(HTTPStatus.UNAUTHORIZED)
-            self.send_header("WWW-Authenticate", 'Basic realm="swipe-sort"')
-            self.send_header("Content-Length", "0")
-            self.end_headers()
+        def _cookie(self, token: str, max_age: int) -> str:
+            # SameSite=Lax:其他網站送來的 POST 不會帶上 cookie
+            secure = "; Secure" if self.headers.get("X-Forwarded-Proto") == "https" else ""
+            return f"{COOKIE}={token}; Path=/; Max-Age={max_age}; HttpOnly; SameSite=Lax{secure}"
+
+        def _unauthorized(self):
+            self._error("請先登入", HTTPStatus.UNAUTHORIZED)
+
+        def _body(self) -> dict | None:
+            """讀取 JSON 內容。格式錯誤時直接回應,並回傳 None。"""
+            try:
+                n = int(self.headers.get("Content-Length") or 0)
+            except ValueError:
+                n = -1
+            if not 0 <= n <= MAX_BODY:
+                self.close_connection = True  # 沒讀完的內容會弄亂下一個請求
+                self._error("內容長度錯誤", HTTPStatus.REQUEST_ENTITY_TOO_LARGE)
+                return None
+            raw = self.rfile.read(n)
+            # 其他來源的網頁要送 JSON 得先通過 CORS 預檢,藉此擋掉 CSRF
+            if self.headers.get_content_type() != "application/json":
+                self._error("Content-Type 必須是 application/json", HTTPStatus.UNSUPPORTED_MEDIA_TYPE)
+                return None
+            try:
+                body = json.loads(raw or b"{}")
+            except ValueError:
+                body = None
+            if not isinstance(body, dict):
+                self._error("JSON 格式錯誤")
+                return None
+            return body
+
+        def _auth_post(self, path: str, body: dict, user: dict):
+            """處理帳號的 POST。不是帳號的路徑時回傳 False。"""
+            auth, client = app.auth, self.client_address[0]
+            if path == "/api/logout":
+                auth.logout(self._token())
+                self._json({"ok": True}, cookie=self._cookie("", 0))
+                return True
+            if path == "/api/password":
+                auth.change_password(user["username"], body.get("old"), body.get("new"), self._token(), client)
+            elif path in ("/api/users", "/api/users/delete", "/api/users/password"):
+                if not user["admin"]:
+                    raise AuthError("只有管理員可以管理使用者", HTTPStatus.FORBIDDEN)
+                name = body.get("username")
+                if path == "/api/users":
+                    auth.create(name, body.get("password"))
+                elif path == "/api/users/delete":
+                    auth.delete(name)
+                else:
+                    auth.set_password(name, body.get("password"), keep=self._token())
+            else:
+                return False
+            self._json({"ok": True})
+            return True
 
         # ---------- 路由 ----------
 
@@ -127,18 +176,27 @@ def make_handler(app: App):
             self.do_GET()
 
         def do_GET(self):
-            if not self._authorized():
-                return self._challenge()
             url = urlparse(self.path)
+            user = app.auth.user_for(self._token())
+            # 靜態檔案是公開的程式碼,登入頁也要用
+            if not user and url.path not in ("/", "/index.html") and not url.path.startswith("/static/"):
+                return self._unauthorized()
             q = {k: v[-1] for k, v in parse_qs(url.query).items()}
             try:
                 if url.path in ("/", "/index.html"):
-                    return self._send_file(STATIC / "index.html", "text/html; charset=utf-8")
+                    return self._send_file(STATIC / ("index.html" if user else "login.html"),
+                                           "text/html; charset=utf-8", "no-store")
                 if url.path.startswith("/static/"):
                     p = (STATIC / url.path[len("/static/"):]).resolve()
                     if STATIC.resolve() not in p.parents or not p.is_file():
                         return self._error("not found", HTTPStatus.NOT_FOUND)
                     return self._send_file(p)
+                if url.path == "/api/me":
+                    return self._json(user)
+                if url.path == "/api/users":
+                    if not user["admin"]:
+                        return self._error("只有管理員可以管理使用者", HTTPStatus.FORBIDDEN)
+                    return self._json({"users": app.auth.users()})
                 if url.path == "/api/folders":
                     return self._json({"folders": app.lib.folders(), "stats": app.lib.stats()})
                 if url.path == "/api/queue":
@@ -172,14 +230,21 @@ def make_handler(app: App):
                 return self._error(str(e))
 
         def do_POST(self):
-            if not self._authorized():
-                return self._challenge()
             url = urlparse(self.path)
+            body = self._body()
+            if body is None:
+                return
             try:
-                n = int(self.headers.get("Content-Length") or 0)
-                body = json.loads(self.rfile.read(n) or b"{}") if n else {}
-            except ValueError:
-                return self._error("JSON 格式錯誤")
+                if url.path == "/api/login":
+                    token = app.auth.login(body.get("username"), body.get("password"), self.client_address[0])
+                    return self._json({"ok": True}, cookie=self._cookie(token, SESSION_SECONDS))
+                user = app.auth.user_for(self._token())
+                if not user:
+                    return self._unauthorized()
+                if self._auth_post(url.path, body, user):
+                    return
+            except AuthError as e:
+                return self._error(str(e), e.status)
             lib = app.lib
             try:
                 if url.path == "/api/decide":
@@ -212,6 +277,12 @@ def make_handler(app: App):
     return Handler
 
 
+def show_admin(password: str) -> None:
+    print(f"swipe-sort: 管理員帳號: {ADMIN}\n"
+          f"swipe-sort: 管理員密碼: {password}\n"
+          "swipe-sort: 密碼只會顯示這一次,登入後請更改", flush=True)
+
+
 def main(argv: list[str] | None = None) -> None:
     env = os.environ
     ap = argparse.ArgumentParser(prog="swipe-sort", description="左滑刪除、右滑保留,整理資料夾裡的圖片和影片")
@@ -219,7 +290,17 @@ def main(argv: list[str] | None = None) -> None:
     ap.add_argument("--data", default=env.get("SWIPE_DATA", "./data"), help="存放資料庫和預覽快取的資料夾")
     ap.add_argument("--host", default=env.get("SWIPE_HOST", "0.0.0.0"))
     ap.add_argument("--port", type=int, default=int(env.get("SWIPE_PORT", 8080)))
+    ap.add_argument("--reset-admin", action="store_true", help="重設 admin 的密碼,輸出新密碼後結束")
     args = ap.parse_args(argv)
+    if args.reset_admin:
+        data = Path(args.data).resolve()
+        if not data.is_dir():
+            ap.error(f"資料夾不存在: {data}")
+        try:
+            show_admin(Auth(data).reset_admin())
+        except AuthError as e:
+            sys.exit(str(e))
+        return
     if not args.root:
         ap.error("請用 --root 或 SWIPE_ROOT 指定要整理的資料夾")
 
@@ -227,9 +308,13 @@ def main(argv: list[str] | None = None) -> None:
     data.mkdir(parents=True, exist_ok=True)
     try:
         lib = Library(args.root, data / "swipe.db", scan=False)
-    except SwipeError as e:
+        auth = Auth(data)
+        password = auth.ensure_admin(env.get("SWIPE_PASSWORD") or None)
+    except (SwipeError, AuthError) as e:
         sys.exit(str(e))
-    app = App(lib, data, env.get("SWIPE_PASSWORD") or None)
+    if password:
+        show_admin(password)
+    app = App(lib, data, auth)
     srv = ThreadingHTTPServer((args.host, args.port), make_handler(app))
     srv.daemon_threads = True
 
