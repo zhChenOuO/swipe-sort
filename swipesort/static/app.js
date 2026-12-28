@@ -8,6 +8,7 @@ const state = {
   folder: load("folder", ""),
   muted: load("muted", "1") === "1",
   queue: [],
+  pos: 0, // 目前看到佇列的第幾個;前後翻看時還沒決定的會留在佇列裡
   after: "",
   exhausted: false,
   loading: null,
@@ -21,6 +22,7 @@ const state = {
   browse: { items: [], index: 0, after: "", exhausted: false, loading: null },
 };
 const browsing = () => state.mode === "browse";
+const current = () => state.queue[state.pos];
 
 function load(k, d) { try { return localStorage.getItem("swipe-sort:" + k) ?? d; } catch { return d; } }
 function save(k, v) { try { localStorage.setItem("swipe-sort:" + k, v); } catch {} }
@@ -176,6 +178,7 @@ function bump(path, folderDelta, trashDelta) {
 
 function resetQueue() {
   state.queue = [];
+  state.pos = 0;
   state.after = "";
   state.exhausted = false;
   state.loading = null;
@@ -184,7 +187,7 @@ function resetQueue() {
 }
 
 function refill() {
-  if (state.loading || state.exhausted || state.queue.length >= 8) return state.loading;
+  if (state.loading || state.exhausted || state.queue.length - state.pos >= 8) return state.loading;
   const folder = state.folder;
   state.loading = api(`/api/queue?folder=${encodeURIComponent(folder)}&after=${encodeURIComponent(state.after)}&limit=30`)
     .then(({ items }) => {
@@ -201,7 +204,7 @@ function refill() {
 }
 
 function preload() {
-  for (const it of state.queue.slice(1, 5)) {
+  for (const it of state.queue.slice(state.pos + 1, state.pos + 5)) {
     if (it.kind === "image" && !it._pre) { it._pre = new Image(); it._pre.src = previewUrl(it.path, PREVIEW); }
   }
 }
@@ -276,12 +279,16 @@ function placeCards(cur, neighbors) {
 
 function render() {
   if (browsing()) return renderBrowse();
-  const [cur, next] = state.queue;
-  placeCards(cur, [next]);
+  // 處理完最後一個時,退回前面跳過、還沒決定的
+  if (state.exhausted) state.pos = Math.min(state.pos, Math.max(0, state.queue.length - 1));
+  const cur = current();
+  placeCards(cur, [state.queue[state.pos + 1], state.queue[state.pos - 1]]);
   $("empty-msg").textContent = "這個資料夾已經整理完了 🎉";
   $("empty").hidden = !!cur || !!state.loading || !state.exhausted || !!state.stats.scanning;
   setPath($("info"), cur ? `${cur.path} · ${fmtSize(cur.size)} · ${fmtDate(cur.mtime)}` : "");
   for (const id of ["trash-action", "keep-action"]) $(id).disabled = !cur;
+  $("prev-action").disabled = state.pos <= 0;
+  $("next-action").disabled = !cur || (state.pos >= state.queue.length - 1 && state.exhausted);
   renderStrip();
   preload();
   refill();
@@ -339,8 +346,15 @@ function renderStrip() {
     m.textContent = { keep: "✓", trash: "✕", move: "➜" }[prev.decision];
     p.append(m);
   }
-  if (prev) { p.title = "上一張（點一下還原）"; p.onclick = undo; }
-  const rest = state.queue.slice(0, 5).map((it, i) => itemThumb(it, i ? "next" : "cur"));
+  if (prev) { p.title = "上一個決定（點一下還原）"; p.onclick = undo; }
+  const from = Math.max(0, state.pos - 1);
+  const rest = state.queue.slice(from, from + 5).map((it, k) => {
+    const delta = from + k - state.pos;
+    const t = itemThumb(it, delta ? "next" : "cur");
+    t.style.cursor = "pointer";
+    t.onclick = () => go(delta);
+    return t;
+  });
   strip.replaceChildren(p, ...rest);
 }
 
@@ -373,7 +387,8 @@ $("mute-btn").onclick = () => {
 // ---------- 決定 ----------
 
 async function decide(decision, target) {
-  const item = state.queue[0];
+  const pos = state.pos;
+  const item = current();
   const card = topCard();
   if (!item || state.busy) return;
   state.busy = true;
@@ -390,7 +405,7 @@ async function decide(decision, target) {
   bump(item.path, -1, decision === "trash" ? 1 : 0);
   const entry = { item, decision };
   state.history.push(entry);
-  state.queue.shift();
+  state.queue.splice(pos, 1);
   render();
   state.busy = false;
   try {
@@ -402,7 +417,8 @@ async function decide(decision, target) {
     toast(`沒處理成功：${e.message}`);
     state.history = state.history.filter((h) => h !== entry);
     bump(item.path, 1, decision === "trash" ? -1 : 0);
-    state.queue.unshift(item);
+    state.pos = Math.min(pos, state.queue.length);
+    state.queue.splice(state.pos, 0, item);
     render();
   }
   refreshFoldersSoon();
@@ -424,8 +440,11 @@ async function undo() {
     const label = { trash: "已從垃圾桶救回", keep: "已取消保留", move: "已搬回原位" }[item.undone];
     const inFolder = !state.folder || item.path.startsWith(state.folder + "/");
     if (inFolder && item.kind) {
-      state.queue = state.queue.filter((i) => i.path !== item.path);
-      state.queue.unshift({ path: item.path, kind: item.kind, size: item.size, mtime: item.mtime });
+      // 插在目前的位置,還原後馬上看到它,下一張就是剛才在看的
+      const old = state.queue.findIndex((i) => i.path === item.path);
+      if (old >= 0) state.queue.splice(old, 1);
+      if (old >= 0 && old < state.pos) state.pos--;
+      state.queue.splice(state.pos, 0, { path: item.path, kind: item.kind, size: item.size, mtime: item.mtime });
       render();
     }
     toast(`${label}：${baseName(item.path)}${inFolder ? "" : "（在其他資料夾）"}`);
@@ -503,7 +522,7 @@ function renderBrowse() {
       t.append(m);
     }
     t.style.cursor = "pointer";
-    t.onclick = () => browseGo(i - b.index);
+    t.onclick = () => go(i - b.index);
     return t;
   }));
   for (const it of b.items.slice(b.index + 1, b.index + 4)) {
@@ -512,13 +531,15 @@ function renderBrowse() {
   if (b.index >= b.items.length - 10) browseMore();
 }
 
-function browseGo(delta) {
+// 前後翻看,兩種模式共用,不做任何決定
+function go(delta) {
   const b = state.browse;
-  const ni = b.index + delta;
+  const items = browsing() ? b.items : state.queue;
+  const ni = (browsing() ? b.index : state.pos) + delta;
   if (!delta || state.busy) return;
   if (ni < 0) return toast("已經是第一張");
-  if (ni >= b.items.length) {
-    if (!b.exhausted) { browseMore(); return toast("載入中…"); }
+  if (ni >= items.length) {
+    if (!(browsing() ? b : state).exhausted) { browsing() ? browseMore() : refill(); return toast("載入中…"); }
     return toast("已經是最後一張");
   }
   const card = topCard();
@@ -529,7 +550,7 @@ function browseGo(delta) {
     card.querySelector("video")?.pause();
     setTimeout(() => card.remove(), 260);
   }
-  b.index = ni;
+  if (browsing()) b.index = ni; else state.pos = ni;
   render();
 }
 
@@ -586,7 +607,7 @@ function endDrag(e) {
       dragging = false;
       card.classList.add("snap");
       card.style.transform = "";
-      return browseGo(dx < 0 ? 1 : -1);
+      return go(dx < 0 ? 1 : -1);
     }
   } else if (vert && Math.abs(dy) > VERTICAL_DY) {
     dragging = false;
@@ -719,8 +740,8 @@ $("trash-action").onclick = () => decide("trash");
 $("keep-action").onclick = () => decide("keep");
 $("undo-action").onclick = undo;
 $("move-action").onclick = () => openMove();
-$("prev-action").onclick = () => browseGo(-1);
-$("next-action").onclick = () => browseGo(1);
+$("prev-action").onclick = () => go(-1);
+$("next-action").onclick = () => go(1);
 $("mode-btn").onclick = () => setMode(browsing() ? "sort" : "browse");
 
 // ---------- 搬移 ----------
@@ -728,7 +749,7 @@ $("mode-btn").onclick = () => setMode(browsing() ? "sort" : "browse");
 const recentTargets = () => { try { return JSON.parse(load("recent", "[]")) || []; } catch { return []; } };
 
 function openMove() {
-  if (browsing() || !state.queue[0] || state.busy) return;
+  if (browsing() || !current() || state.busy) return;
   $("move-filter").value = "";
   renderMoveList();
   $("move-dialog").showModal();
@@ -736,7 +757,7 @@ function openMove() {
 }
 
 function renderMoveList() {
-  const item = state.queue[0];
+  const item = current();
   if (!item) return;
   const here = parentOf(item.path);
   const q = $("move-filter").value.trim().replace(/^\/+|\/+$/g, "");
@@ -778,16 +799,18 @@ $("move-dialog").onclick = (e) => { if (e.target === $("move-dialog")) $("move-d
 document.addEventListener("keydown", (e) => {
   if (!$("trash-view").hidden || document.querySelector("dialog[open]") || e.metaKey || e.ctrlKey) return;
   if (browsing()) {
-    if (e.key === "ArrowLeft" || e.key === "ArrowUp") { e.preventDefault(); browseGo(-1); }
-    else if (e.key === "ArrowRight" || e.key === "ArrowDown") { e.preventDefault(); browseGo(1); }
+    if (e.key === "ArrowLeft" || e.key === "ArrowUp") { e.preventDefault(); go(-1); }
+    else if (e.key === "ArrowRight" || e.key === "ArrowDown") { e.preventDefault(); go(1); }
     else if (e.key === " ") {
       const v = topCard()?.querySelector("video");
       if (v) { e.preventDefault(); v.paused ? v.play().catch(() => {}) : v.pause(); }
     }
     return;
   }
-  if (e.key === "ArrowLeft") { e.preventDefault(); decide("trash"); }
-  else if (e.key === "ArrowRight") { e.preventDefault(); decide("keep"); }
+  if (e.key === "ArrowLeft") { e.preventDefault(); go(-1); }
+  else if (e.key === "ArrowRight") { e.preventDefault(); go(1); }
+  else if (e.key === "d" || e.key === "D" || e.key === "Delete") { e.preventDefault(); decide("trash"); }
+  else if (e.key === "k" || e.key === "K") { e.preventDefault(); decide("keep"); }
   else if (e.key === "ArrowUp" || e.key === "u" || e.key === "U" || e.key === "Backspace") { e.preventDefault(); undo(); }
   else if (e.key === "ArrowDown" || e.key === "m" || e.key === "M") { e.preventDefault(); openMove(); }
   else if (e.key === " ") {
