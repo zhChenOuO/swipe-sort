@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import functools
 import hashlib
 import threading
 from pathlib import Path
@@ -34,6 +35,14 @@ def _lock_for(key: str) -> threading.Lock:
         return _locks.setdefault(key, threading.Lock())
 
 
+@functools.cache
+def _formats() -> list[str]:
+    # 只開放一般圖片格式。Pillow 看的是內容不是副檔名,不限制的話,
+    # 改名成 .jpg 的 EPS、PDF 等檔案也會交給比較少人用的解碼器
+    Image.init()
+    return [f for f in ("JPEG", "MPO", "PNG", "GIF", "WEBP", "BMP", "TIFF", "HEIF", "AVIF") if f in Image.OPEN]
+
+
 def preview(src: Path, cache_dir: Path, size: int) -> Path | None:
     is_video = media_kind(src.name) == "video"
     if not is_video and (Image is None or src.suffix.lower() in PASSTHROUGH):
@@ -50,7 +59,7 @@ def preview(src: Path, cache_dir: Path, size: int) -> Path | None:
         if is_video:
             return out if transcode.poster(src, out, size) else None
         try:
-            with Image.open(src) as im:
+            with Image.open(src, formats=_formats()) as im:
                 im = ImageOps.exif_transpose(im)
                 im.thumbnail((size, size))
                 if im.mode not in ("RGB", "L"):

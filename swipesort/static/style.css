@@ -19,6 +19,8 @@ button { font: inherit; color: inherit; cursor: pointer; touch-action: manipulat
 header, #actions, #strip, #seek-row, .node { user-select: none; -webkit-user-select: none; }
 .muted { color: var(--muted); }
 [hidden] { display: none !important; }
+:focus-visible { outline: 2px solid #6cb4ff; outline-offset: 2px; }
+.node:focus-visible, .icon:focus-visible { outline-offset: -2px; }
 .ltr { direction: ltr; unicode-bidi: isolate; }
 
 header, .bar { display: flex; gap: 8px; align-items: center; padding: 10px 16px;
@@ -88,6 +90,8 @@ body:not(.browse) #stage.dragging .card.back:has(+ .card.back) { opacity: 0; }
 }
 .card .kind { position: absolute; bottom: 10px; left: 10px; background: #0009;
   border-radius: 6px; padding: 2px 8px; font-size: 12px; }
+.card .arc { padding: 24px; text-align: center; word-break: break-all; font-size: 64px; }
+.card .arc p { margin: 8px 0 0; font-size: 15px; }
 .card .err { color: var(--muted); padding: 20px; text-align: center; word-break: break-all; }
 #empty { position: absolute; inset: 0; display: flex; flex-direction: column; gap: 12px;
   align-items: center; justify-content: center; text-align: center; }
@@ -136,7 +140,7 @@ body:not(.browse) #stage.dragging .card.back:has(+ .card.back) { opacity: 0; }
   box-shadow: 0 4px 16px #0008; z-index: 10; }
 
 #strip { display: flex; gap: 6px; justify-content: center; padding: 8px 16px 0; }
-.st { width: 56px; height: 56px; flex: none; border-radius: 8px; overflow: hidden; position: relative;
+.st { padding: 0; width: 56px; height: 56px; flex: none; border-radius: 8px; overflow: hidden; position: relative;
   background: var(--panel); border: 2px solid transparent; display: flex; align-items: center;
   justify-content: center; font-size: 18px; color: var(--muted); }
 .st img { width: 100%; height: 100%; object-fit: cover; }
@@ -163,12 +167,12 @@ body:not(.browse) #stage.dragging .card.back:has(+ .card.back) { opacity: 0; }
 .move-head { font-size: 12px; color: var(--muted); padding: 10px 8px 4px; }
 .move-opt { display: block; width: 100%; text-align: left; background: none; border: 0; padding: 8px;
   border-radius: 8px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; direction: rtl; }
-.move-opt:hover, .move-opt:focus-visible { background: var(--line); outline: none; }
+.move-opt:hover, .move-opt:focus-visible { background: var(--line); }
 .move-opt.new { color: #f5a524; }
 
 body.browse .sort-only, body:not(.browse) .browse-only { display: none !important; }
 /* 瀏覽模式的圖示檢視 */
-#view-bar { display: flex; gap: 6px; align-items: center; padding: 8px 16px 0; }
+#view-bar { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; padding: 8px 16px 0; }
 #view-bar .chip.on { background: var(--fg); color: var(--bg); border-color: var(--fg); }
 #view-count { margin-left: auto; font-size: 13px; white-space: nowrap; }
 #browse-grid { display: none; }
@@ -179,7 +183,7 @@ body.grid #browse-grid.s { grid-template-columns: repeat(auto-fill, minmax(76px,
 body.grid #stage:not(:has(#empty:not([hidden]))), body.grid #info, body.grid #strip,
 body.grid #seek-row, body.grid #actions { display: none; }
 .icon { position: relative; min-width: 0; padding: 0; border: 2px solid transparent; border-radius: 10px;
-  overflow: hidden; background: var(--panel); outline: none; }
+  overflow: hidden; background: var(--panel); }
 .icon.cur { border-color: var(--fg); }
 .icon .pic { aspect-ratio: 1; display: flex; align-items: center; justify-content: center;
   overflow: hidden; background: #000; font-size: 24px; }

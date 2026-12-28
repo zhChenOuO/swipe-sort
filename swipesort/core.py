@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import bisect
+import heapq
 import os
+import re
 import shutil
 import sqlite3
 import threading
@@ -18,6 +20,7 @@ IMAGE_EXT = {
 VIDEO_EXT = {
     ".mp4", ".mov", ".m4v", ".webm", ".mkv", ".avi", ".3gp", ".mts", ".m2ts", ".wmv",
 }
+ARCHIVE_EXT = {".zip": "zip", ".cbz": "zip", ".rar": "rar", ".cbr": "rar", ".7z": "7z", ".cb7": "7z"}
 TRASH_DIR = ".swipe-trash"
 KEEP, TRASH, MOVE = "keep", "trash", "move"
 
@@ -29,6 +32,12 @@ def media_kind(name: str) -> str | None:
     if ext in VIDEO_EXT:
         return "video"
     return None
+
+
+def archive_kind(name: str) -> str | None:
+    if re.search(r"\.part0*([2-9]|[1-9]\d+)\.rar$", name, re.I):
+        return None  # 分卷的第 2 卷以後,從第 1 卷打開就好
+    return ARCHIVE_EXT.get(os.path.splitext(name)[1].lower())
 
 
 def skipped(name: str) -> bool:
@@ -78,6 +87,9 @@ class Library:
         self._db.commit()
         self._paths: list[str] = []
         self._entries: dict[str, Entry] = {}
+        # 壓縮檔只能在瀏覽模式打開來看,不參與保留、刪除和計數
+        self._archives: dict[str, Entry] = {}
+        self._archive_paths: list[str] = []
         # 搬過去的新路徑也算處理過,不然掃描時會在目標資料夾再出現一次
         self._decided: set[str] = set()
         for path, decision, dest in self._db.execute("SELECT path, decision, trash_path FROM decisions"):
@@ -112,10 +124,16 @@ class Library:
             raise SwipeError(f"找不到檔案: {rel}")
         return p
 
+    def archive_path(self, rel: str) -> Path:
+        p = self._abs(rel)
+        if not p.is_file() or archive_kind(p.name) is None:
+            raise SwipeError(f"找不到壓縮檔: {rel}")
+        return p
+
     # ---------- 掃描 ----------
 
     def _entry(self, rel: str, p: Path) -> Entry | None:
-        kind = media_kind(p.name)
+        kind = media_kind(p.name) or ("archive" if archive_kind(p.name) else None)
         if kind is None:
             return None
         try:
@@ -133,6 +151,7 @@ class Library:
 
     def _scan(self) -> int:
         entries: dict[str, Entry] = {}
+        archives: dict[str, Entry] = {}
         for dirpath, dirnames, filenames in os.walk(self.root):
             dirnames[:] = sorted(d for d in dirnames if not skipped(d))
             reldir = os.path.relpath(dirpath, self.root)
@@ -142,10 +161,12 @@ class Library:
                 rel = name if reldir == "." else f"{reldir}/{name}".replace(os.sep, "/")
                 e = self._entry(rel, Path(dirpath) / name)
                 if e:
-                    entries[rel] = e
+                    (archives if e.kind == "archive" else entries)[rel] = e
         with self._lock:
             self._entries = entries
             self._paths = sorted(entries)
+            self._archives = archives
+            self._archive_paths = sorted(archives)
             self.scanned_at = time.time()
         return len(entries)
 
@@ -164,23 +185,31 @@ class Library:
         with self._lock:
             total: dict[str, int] = {}
             pending: dict[str, int] = {}
+            archives: dict[str, int] = {}
+
+            def chain(rel: str) -> list[str]:
+                folder = folder_of(rel)
+                parts = folder.split("/") if folder else []
+                return [""] + ["/".join(parts[: i + 1]) for i in range(len(parts))]
+
+            for rel in self._archive_paths:
+                for f in chain(rel):
+                    archives[f] = archives.get(f, 0) + 1
+                    total.setdefault(f, 0)
             for rel in self._paths:
                 undecided = rel not in self._decided
-                folder = folder_of(rel)
-                chain = [""]
-                if folder:
-                    parts = folder.split("/")
-                    chain += ["/".join(parts[: i + 1]) for i in range(len(parts))]
-                for f in chain:
+                for f in chain(rel):
                     total[f] = total.get(f, 0) + 1
                     if undecided:
                         pending[f] = pending.get(f, 0) + 1
-            return [{"path": f, "total": total[f], "pending": pending.get(f, 0)} for f in sorted(total)]
+            return [{"path": f, "total": total[f], "pending": pending.get(f, 0), "archives": archives.get(f, 0)}
+                    for f in sorted(total)]
 
-    def _start(self, folder: str, after: str) -> int:
-        start = bisect.bisect_right(self._paths, after) if after else 0
+    def _start(self, folder: str, after: str, paths: list[str] | None = None) -> int:
+        paths = self._paths if paths is None else paths
+        start = bisect.bisect_right(paths, after) if after else 0
         if folder:
-            start = max(start, bisect.bisect_left(self._paths, folder + "/"))
+            start = max(start, bisect.bisect_left(paths, folder + "/"))
         return start
 
     def queue(self, folder: str = "", after: str = "", limit: int = 30) -> list[dict]:
@@ -198,18 +227,20 @@ class Library:
             return out
 
     def listing(self, folder: str = "", after: str = "", limit: int = 100) -> list[dict]:
-        """瀏覽模式用:folder 底下所有還在原位的檔案,不管處理過沒有,附上決定。"""
+        """瀏覽模式用:folder 底下所有還在原位的檔案,不管處理過沒有,附上決定。壓縮檔也列在裡面。"""
         folder = folder.strip("/")
         with self._lock:
             decisions = dict(self._db.execute("SELECT path, decision FROM decisions"))
             out = []
-            for rel in self._paths[self._start(folder, after):]:
+            archives = self._archive_paths[self._start(folder, after, self._archive_paths):]
+            for rel in heapq.merge(self._paths[self._start(folder, after):], archives):
                 if not in_folder(rel, folder):
                     break
                 d = decisions.get(rel)
                 if d in (TRASH, MOVE):  # 已經不在這裡了
                     continue
-                out.append({**self._entries[rel].as_dict(), "decision": d})
+                e = self._entries.get(rel) or self._archives[rel]
+                out.append({**e.as_dict(), "decision": d})
                 if len(out) >= limit:
                     break
             return out

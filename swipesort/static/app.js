@@ -46,6 +46,10 @@ const q = (p, extra = "") => `path=${encodeURIComponent(p)}${extra}`;
 const videoUrl = (p) => `/api/video?${q(p)}`;
 const NATIVE_VIDEO = /\.(mp4|m4v|mov|webm)$/i;
 const previewUrl = (p, size, trash) => `/api/preview?${q(p, `&size=${size}${trash ? "&trash=1" : ""}`)}`;
+// 圖片可能是資料夾裡的檔案,也可能在壓縮檔裡
+const itemUrl = (it, size) => it.arc
+  ? `/api/archive/preview?${q(it.arc, `&i=${it.index}&size=${size}&v=${it.mtime}`)}`
+  : previewUrl(it.path, size);
 const baseName = (p) => p.slice(p.lastIndexOf("/") + 1);
 // 外層 rtl 讓過長的路徑從左邊省略,內層 ltr 保持字的順序
 function setPath(el, text) {
@@ -121,6 +125,12 @@ function renderTree() {
     const open = !f.path || state.expanded.has(f.path);
     const row = document.createElement("div");
     row.className = `node${f.path === state.folder ? " sel" : ""}${f.pending ? "" : " done"}`;
+    row.dataset.path = f.path;
+    row.setAttribute("role", "treeitem");
+    row.setAttribute("aria-level", depth + 1);
+    row.setAttribute("aria-selected", f.path === state.folder);
+    if (children.length) row.setAttribute("aria-expanded", open);
+    row.tabIndex = f.path === state.folder ? 0 : -1;
     row.style.paddingLeft = `${8 + depth * 16}px`;
     const caret = document.createElement("span");
     caret.className = "caret";
@@ -134,7 +144,7 @@ function renderTree() {
     n.title = f.path || "全部";
     const c = document.createElement("span");
     c.className = "c";
-    c.textContent = `${f.pending}/${f.total}`;
+    c.textContent = `${f.archives ? `📦${f.archives} ` : ""}${f.pending}/${f.total}`;
     row.append(caret, n, c);
     row.onclick = () => selectFolder(f.path);
     rows.push(row);
@@ -142,8 +152,41 @@ function renderTree() {
   };
   const root = state.folders.find((f) => !f.path);
   if (root) add(root, 0);
+  const focused = $("tree").contains(document.activeElement) ? document.activeElement.dataset.path : null;
   $("tree").replaceChildren(...rows);
+  if (!rows.some((r) => r.tabIndex === 0) && rows[0]) rows[0].tabIndex = 0;
+  if (focused !== null) focusNode(rows.find((r) => r.dataset.path === focused) ?? rows.find((r) => r.tabIndex === 0));
 }
+
+function focusNode(row) {
+  if (!row) return;
+  $("tree").querySelector('[tabindex="0"]')?.setAttribute("tabindex", -1);
+  row.tabIndex = 0;
+  row.focus();
+}
+
+$("tree").onkeydown = (e) => {
+  const row = e.target.closest(".node");
+  if (!row || e.metaKey || e.ctrlKey || e.altKey) return;
+  const path = row.dataset.path;
+  const open = row.getAttribute("aria-expanded");
+  const byPath = (p) => [...$("tree").children].find((r) => r.dataset.path === p);
+  const keys = {
+    ArrowDown: () => focusNode(row.nextElementSibling),
+    ArrowUp: () => focusNode(row.previousElementSibling),
+    Home: () => focusNode($("tree").firstElementChild),
+    End: () => focusNode($("tree").lastElementChild),
+    ArrowRight: () => (open === "false" ? toggleExpand(path) : open && focusNode(row.nextElementSibling)),
+    ArrowLeft: () => (open === "true" && path ? toggleExpand(path) : path && focusNode(byPath(parentOf(path)))),
+    Enter: () => selectFolder(path),
+    " ": () => selectFolder(path),
+  };
+  if (!keys[e.key]) return;
+  // 不要讓整頁的快捷鍵(上一張、刪除…)也收到
+  e.preventDefault();
+  e.stopPropagation();
+  keys[e.key]();
+};
 
 function toggleExpand(path) {
   state.expanded.has(path) ? state.expanded.delete(path) : state.expanded.add(path);
@@ -209,7 +252,7 @@ function refill() {
 
 function preload() {
   for (const it of state.queue.slice(state.pos + 1, state.pos + 5)) {
-    if (it.kind === "image" && !it._pre) { it._pre = new Image(); it._pre.src = previewUrl(it.path, PREVIEW); }
+    if (it.kind === "image" && !it._pre) { it._pre = new Image(); it._pre.src = itemUrl(it, PREVIEW); }
   }
 }
 
@@ -243,9 +286,17 @@ function makeCard(item) {
     v.onloadeddata = () => { k.textContent = converting ? "影片（預覽版）" : "影片"; };
     v.onerror = () => { k.remove(); fail("這個影片沒辦法播放，還是可以滑"); };
     card.append(v, k);
+  } else if (item.kind === "archive") {
+    const d = document.createElement("div");
+    d.className = "arc";
+    d.textContent = "📦";
+    const p = document.createElement("p");
+    p.textContent = `${baseName(item.path)}（點一下或按 Enter 打開）`;
+    d.append(p);
+    card.append(d);
   } else {
     const img = document.createElement("img");
-    img.src = previewUrl(item.path, PREVIEW);
+    img.src = itemUrl(item, PREVIEW);
     img.alt = "";
     img.draggable = false;
     img.onerror = () => fail("無法顯示這張圖片，還是可以滑");
@@ -314,7 +365,8 @@ function thumbImg(src) {
 }
 
 function thumb(cls, src, fallback) {
-  const d = document.createElement("div");
+  const d = document.createElement("button");
+  d.type = "button";
   d.className = `st ${cls}`;
   if (src) {
     const img = thumbImg(src);
@@ -326,10 +378,23 @@ function thumb(cls, src, fallback) {
   return d;
 }
 
-const itemThumb = (it, cls) => thumb(cls, previewUrl(it.path, 200), it.kind === "video" ? "🎬" : "🖼");
+const itemThumb = (it, cls) => {
+  const t = it.kind === "archive" ? thumb(cls, null, "📦")
+    : thumb(cls, itemUrl(it, 200), it.kind === "video" ? "🎬" : "🖼");
+  t.setAttribute("aria-label", baseName(it.path));
+  if (cls === "cur") t.setAttribute("aria-current", "true");
+  return t;
+};
+
+// 縮圖列每次都重建,鍵盤焦點要留在目前這張
+function fillStrip(...els) {
+  const strip = $("strip");
+  const focused = strip.contains(document.activeElement);
+  strip.replaceChildren(...els);
+  if (focused) strip.querySelector(".cur")?.focus();
+}
 
 function renderStrip() {
-  const strip = $("strip");
   const prev = state.history.at(-1);
   let p;
   if (!prev) {
@@ -359,7 +424,7 @@ function renderStrip() {
     t.onclick = () => go(delta);
     return t;
   });
-  strip.replaceChildren(p, ...rest);
+  fillStrip(p, ...rest);
 }
 
 function bindVideo() {
@@ -480,6 +545,34 @@ function setMode(mode) {
   reload();
 }
 
+// ---------- 壓縮檔 ----------
+
+async function openArchive(path) {
+  const parent = state.browse;
+  toast("正在打開壓縮檔…");
+  try {
+    const { items, mtime, files } = await api(`/api/archive?${q(path)}`);
+    if (parent !== state.browse || !browsing()) return; // 等待時已經換到別的地方
+    const usable = items.filter((i) => !i.encrypted);
+    if (!usable.length) return toast(items.length ? "這個壓縮檔需要密碼" : `壓縮檔裡沒有圖片（共 ${files} 個檔案）`);
+    const locked = items.length - usable.length;
+    toast(locked ? `${locked} 張圖片需要密碼，沒有列出` : `${usable.length} 張圖片`);
+    state.browse = {
+      parent, arc: path, view: state.view, index: 0, after: "", exhausted: true, loading: null,
+      items: usable.map((i) => ({ arc: path, index: i.index, path: `${path}/${i.name}`, kind: "image", size: i.size, mtime })),
+    };
+    setView(state.view === "single" ? state.lastGrid : state.view);
+  } catch (e) { toast(e.message); }
+}
+
+function closeArchive() {
+  const { parent, view } = state.browse;
+  if (!parent) return;
+  state.browse = parent;
+  setView(view);
+}
+$("arc-close").onclick = closeArchive;
+
 function applyView() {
   if (state.view !== "single") state.lastGrid = state.view;
   document.body.classList.toggle("browse", browsing());
@@ -511,8 +604,12 @@ function makeIcon(it, i) {
   img.alt = "";
   img.draggable = false;
   img.onerror = () => img.replaceWith(it.kind === "video" ? "🎬" : "🖼");
-  img.src = previewUrl(it.path, state.view === "s" ? 200 : 400);
-  pic.append(img);
+  if (it.kind === "archive") {
+    pic.append("📦");
+  } else {
+    img.src = itemUrl(it, state.view === "s" ? 200 : 400);
+    pic.append(img);
+  }
   const name = document.createElement("div");
   name.className = "name";
   name.textContent = baseName(it.path);
@@ -525,7 +622,11 @@ function makeIcon(it, i) {
   };
   if (it.decision === "keep") mark("mark", "✓");
   if (it.kind === "video") mark("vid", "▶");
-  el.onclick = () => { state.browse.index = i; setView("single"); };
+  el.setAttribute("aria-label", name.textContent);
+  el.onclick = () => {
+    gridSelect(i);
+    it.kind === "archive" ? openArchive(it.path) : setView("single");
+  };
   return el;
 }
 
@@ -554,6 +655,15 @@ function gridMore() {
   if (gridding() && g.scrollHeight - g.scrollTop - g.clientHeight < 800) browseMore();
 }
 $("browse-grid").addEventListener("scroll", gridMore, { passive: true });
+
+// 用 Tab 移動時,選取框跟著焦點走
+$("browse-grid").addEventListener("focusin", (e) => {
+  const i = [...$("browse-grid").children].indexOf(e.target.closest(".icon"));
+  if (i < 0 || i === state.browse.index) return;
+  $("browse-grid").querySelector(".cur")?.classList.remove("cur");
+  e.target.classList.add("cur");
+  state.browse.index = i;
+});
 
 function gridSelect(i) {
   const b = state.browse;
@@ -592,6 +702,8 @@ function browseMore() {
 function renderBrowse() {
   const b = state.browse;
   const cur = b.items[b.index];
+  $("arc-close").hidden = !b.arc;
+  $("arc-close").title = b.arc ?? "";
   $("empty-msg").textContent = "這個資料夾沒有圖片或影片";
   $("empty").hidden = !!cur || !!b.loading || !b.exhausted || !!state.stats.scanning;
   if (gridding()) return renderGrid();
@@ -604,7 +716,7 @@ function renderBrowse() {
   $("prev-action").disabled = b.index <= 0;
   $("next-action").disabled = !cur || (b.index >= b.items.length - 1 && b.exhausted);
   const from = Math.max(0, b.index - 2);
-  $("strip").replaceChildren(...b.items.slice(from, b.index + 4).map((it, k) => {
+  fillStrip(...b.items.slice(from, b.index + 4).map((it, k) => {
     const i = from + k;
     const t = itemThumb(it, i === b.index ? "cur" : "next");
     if (it.decision === "keep") {
@@ -618,7 +730,7 @@ function renderBrowse() {
     return t;
   }));
   for (const it of b.items.slice(b.index + 1, b.index + 4)) {
-    if (it.kind === "image" && !it._pre) { it._pre = new Image(); it._pre.src = previewUrl(it.path, PREVIEW); }
+    if (it.kind === "image" && !it._pre) { it._pre = new Image(); it._pre.src = itemUrl(it, PREVIEW); }
   }
   if (b.index >= b.items.length - 10) browseMore();
 }
@@ -715,6 +827,8 @@ function endDrag(e) {
   card.style.transform = "";
   card.querySelectorAll(".badge").forEach((b) => { b.style.opacity = 0; });
   if (!dragging && e.type === "pointerup") {
+    const it = browsing() && state.browse.items[state.browse.index];
+    if (it?.kind === "archive") openArchive(it.path);
     const video = card.querySelector("video");
     if (video) video.paused ? video.play().catch(() => {}) : video.pause();
   }
@@ -909,7 +1023,10 @@ $("move-dialog").onclick = (e) => { if (e.target === $("move-dialog")) $("move-d
 
 document.addEventListener("keydown", (e) => {
   if (!$("trash-view").hidden || document.querySelector("dialog[open]") || e.metaKey || e.ctrlKey) return;
+  // 用鍵盤把焦點移到按鈕上時,空白鍵和 Enter 是按下那個按鈕
+  if ((e.key === " " || e.key === "Enter") && e.target.matches?.("button:focus-visible")) return;
   if (gridding()) {
+    if (e.key === "Escape") return closeArchive();
     const cols = getComputedStyle($("browse-grid")).gridTemplateColumns.split(" ").length;
     const step = { ArrowLeft: -1, ArrowRight: 1, ArrowUp: -cols, ArrowDown: cols }[e.key];
     if (step) { e.preventDefault(); gridSelect(state.browse.index + step); }
@@ -917,6 +1034,8 @@ document.addEventListener("keydown", (e) => {
   }
   if (browsing()) {
     if (e.key === "Escape") return setView(state.lastGrid);
+    const it = state.browse.items[state.browse.index];
+    if (e.key === "Enter" && it?.kind === "archive") { e.preventDefault(); return openArchive(it.path); }
     if (e.key === "ArrowLeft" || e.key === "ArrowUp") { e.preventDefault(); go(-1); }
     else if (e.key === "ArrowRight" || e.key === "ArrowDown") { e.preventDefault(); go(1); }
     else if (e.key === " ") {

@@ -18,6 +18,7 @@ from urllib.parse import parse_qs, urlparse
 from .auth import ADMIN, SESSION_SECONDS, Auth, AuthError
 from .core import Library, SwipeError, media_kind
 from . import transcode
+from .archive import Archives
 from .preview import preview
 
 STATIC = Path(__file__).parent / "static"
@@ -34,6 +35,7 @@ class App:
     def __init__(self, lib: Library, data_dir: Path, auth: Auth):
         self.lib = lib
         self.cache_dir = data_dir / "cache"
+        self.archives = Archives(self.cache_dir)
         self.auth = auth
         self.scanning = threading.Lock()
 
@@ -89,6 +91,7 @@ def make_handler(app: App):
             self.send_header("Content-Type", ctype)
             self.send_header("Content-Length", str(length))
             self.send_header("Accept-Ranges", "bytes")
+            self.send_header("X-Content-Type-Options", "nosniff")
             self.send_header("Cache-Control", cache)
             self.end_headers()
             if self.command == "HEAD":
@@ -207,6 +210,13 @@ def make_handler(app: App):
                     return self._json({"items": app.lib.listing(q.get("folder", ""), q.get("after", ""), limit)})
                 if url.path == "/api/trash":
                     return self._json({"items": app.lib.trash_items(), "stats": app.lib.stats()})
+                if url.path == "/api/archive":
+                    return self._json(app.archives.items(app.lib.archive_path(q.get("path", ""))))
+                if url.path == "/api/archive/preview":
+                    src = app.archives.image(app.lib.archive_path(q.get("path", "")), int(q.get("i", -1)))
+                    size = max(64, min(int(q.get("size", 1600)), 4096))
+                    out = preview(src, app.cache_dir, size)
+                    return self._send_file(out or src, "image/jpeg" if out else None, "private, max-age=86400")
                 if url.path in ("/api/file", "/api/preview", "/api/video"):
                     trash = q.get("trash") == "1"
                     src = app.lib.file_path(q.get("path", ""), trash=trash)

@@ -21,7 +21,7 @@
 </header>
 
 <div id="layout">
-<aside id="sidebar" aria-label="資料夾"><div id="tree"></div>
+<aside id="sidebar" aria-label="資料夾"><div id="tree" role="tree" aria-label="資料夾"></div>
   <button id="account-btn" type="button" title="帳號">👤 <span id="account-name"></span></button>
 </aside>
 <div id="backdrop"></div>
@@ -32,6 +32,7 @@
     <button class="chip" data-view="l">大圖示</button>
     <button class="chip" data-view="m">中圖示</button>
     <button class="chip" data-view="s">小圖示</button>
+    <button id="arc-close" class="chip" hidden>← 離開壓縮檔</button>
     <span id="view-count" class="muted"></span>
   </div>
   <div id="browse-grid"></div>
