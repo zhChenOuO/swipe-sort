@@ -27,6 +27,14 @@
 <div id="backdrop"></div>
 <div id="content">
 <main id="sort-view">
+  <div id="view-bar" class="browse-only" role="group" aria-label="檢視方式">
+    <button class="chip" data-view="single">單張</button>
+    <button class="chip" data-view="l">大圖示</button>
+    <button class="chip" data-view="m">中圖示</button>
+    <button class="chip" data-view="s">小圖示</button>
+    <span id="view-count" class="muted"></span>
+  </div>
+  <div id="browse-grid"></div>
   <div id="stage">
     <div id="empty" hidden>
       <p id="empty-msg">這個資料夾已經整理完了 🎉</p>
@@ -41,12 +49,12 @@
     <span id="time" class="muted"></span>
   </div>
   <nav id="actions">
-    <button id="prev-action" class="round small" title="上一張 (←)">‹</button>
-    <button id="trash-action" class="round bad sort-only" title="刪除 (D 或往左滑)">✕</button>
-    <button id="undo-action" class="round small sort-only" title="還原上一步 (↑ 或往上滑)">↶</button>
-    <button id="move-action" class="round small sort-only" title="搬移到其他資料夾 (↓ 或往下滑)">📁</button>
-    <button id="keep-action" class="round good sort-only" title="保留 (K 或往右滑)">✓</button>
-    <button id="next-action" class="round small" title="下一張 (→)">›</button>
+    <button id="prev-action" class="round small" title="上一張 (← 或滾輪往上)">‹<span class="cap">上一張<kbd>←</kbd></span></button>
+    <button id="trash-action" class="round bad sort-only" title="刪除 (D 或往左滑)">✕<span class="cap">刪除<kbd>D</kbd><small>左滑</small></span></button>
+    <button id="undo-action" class="round small sort-only" title="還原上一步 (↑ 或往上滑)">↶<span class="cap">還原<kbd>↑</kbd><small>上滑</small></span></button>
+    <button id="move-action" class="round small sort-only" title="搬移到其他資料夾 (↓ 或往下滑)">📁<span class="cap">搬移<kbd>↓</kbd><small>下滑</small></span></button>
+    <button id="keep-action" class="round good sort-only" title="保留 (K 或往右滑)">✓<span class="cap">保留<kbd>K</kbd><small>右滑</small></span></button>
+    <button id="next-action" class="round small" title="下一張 (→ 或滾輪往下)">›<span class="cap">下一張<kbd>→</kbd></span></button>
   </nav>
 </main>
 

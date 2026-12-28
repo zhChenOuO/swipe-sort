@@ -18,10 +18,14 @@ const state = {
   expanded: new Set(JSON.parse(load("expanded", "[]") || "[]")),
   stats: {},
   mode: load("mode", "sort") === "browse" ? "browse" : "sort",
+  // 瀏覽模式的檢視方式:單張,或大(l)、中(m)、小(s)圖示
+  view: ["l", "m", "s"].includes(load("view", "single")) ? load("view", "single") : "single",
+  lastGrid: "m",
   // 瀏覽模式:可以前後翻,不做任何決定
   browse: { items: [], index: 0, after: "", exhausted: false, loading: null },
 };
 const browsing = () => state.mode === "browse";
+const gridding = () => browsing() && state.view !== "single";
 const current = () => state.queue[state.pos];
 
 function load(k, d) { try { return localStorage.getItem("swipe-sort:" + k) ?? d; } catch { return d; } }
@@ -470,10 +474,96 @@ function setModeLabel() {
 function setMode(mode) {
   state.mode = mode;
   save("mode", mode);
-  document.body.classList.toggle("browse", browsing());
+  applyView();
   setModeLabel();
   $("mode-btn").title = browsing() ? "切回整理模式" : "切到純瀏覽模式（只看不處理）";
   reload();
+}
+
+function applyView() {
+  if (state.view !== "single") state.lastGrid = state.view;
+  document.body.classList.toggle("browse", browsing());
+  document.body.classList.toggle("grid", gridding());
+  for (const b of $("view-bar").querySelectorAll("button")) {
+    b.classList.toggle("on", b.dataset.view === state.view);
+    b.setAttribute("aria-pressed", b.dataset.view === state.view);
+  }
+}
+
+function setView(view) {
+  state.view = view;
+  save("view", view);
+  applyView();
+  render();
+  if (gridding()) gridSelect(state.browse.index);
+}
+$("view-bar").onclick = (e) => { if (e.target.dataset.view) setView(e.target.dataset.view); };
+
+function makeIcon(it, i) {
+  const el = document.createElement("button");
+  el.className = "icon";
+  el.type = "button";
+  el.title = it.path;
+  const pic = document.createElement("div");
+  pic.className = "pic";
+  const img = document.createElement("img");
+  img.loading = "lazy";
+  img.alt = "";
+  img.draggable = false;
+  img.onerror = () => img.replaceWith(it.kind === "video" ? "🎬" : "🖼");
+  img.src = previewUrl(it.path, state.view === "s" ? 200 : 400);
+  pic.append(img);
+  const name = document.createElement("div");
+  name.className = "name";
+  name.textContent = baseName(it.path);
+  el.append(pic, name);
+  const mark = (cls, text) => {
+    const m = document.createElement("span");
+    m.className = cls;
+    m.textContent = text;
+    el.append(m);
+  };
+  if (it.decision === "keep") mark("mark", "✓");
+  if (it.kind === "video") mark("vid", "▶");
+  el.onclick = () => { state.browse.index = i; setView("single"); };
+  return el;
+}
+
+// 只補上新載入的圖示;換資料夾或換大小時才整個重建
+let gridOf = {};
+function renderGrid() {
+  const b = state.browse;
+  const grid = $("browse-grid");
+  placeCards(undefined, []);
+  if (gridOf.b !== b || gridOf.view !== state.view) {
+    grid.replaceChildren();
+    grid.className = state.view;
+    grid.scrollTop = 0;
+    gridOf = { b, view: state.view };
+  }
+  const n = grid.childElementCount;
+  grid.append(...b.items.slice(n).map((it, k) => makeIcon(it, n + k)));
+  grid.hidden = !b.items.length;
+  $("view-count").textContent = `${b.items.length}${b.exhausted ? "" : "+"} 個`;
+  if (!grid.querySelector(".cur")) grid.children[b.index]?.classList.add("cur");
+  gridMore();
+}
+
+function gridMore() {
+  const g = $("browse-grid");
+  if (gridding() && g.scrollHeight - g.scrollTop - g.clientHeight < 800) browseMore();
+}
+$("browse-grid").addEventListener("scroll", gridMore, { passive: true });
+
+function gridSelect(i) {
+  const b = state.browse;
+  const grid = $("browse-grid");
+  b.index = Math.max(0, Math.min(i, b.items.length - 1));
+  grid.querySelector(".cur")?.classList.remove("cur");
+  const el = grid.children[b.index];
+  el?.classList.add("cur");
+  el?.focus({ preventScroll: true });
+  el?.scrollIntoView({ block: "nearest" });
 }
 
 function resetBrowse() {
@@ -502,9 +592,11 @@ function browseMore() {
 function renderBrowse() {
   const b = state.browse;
   const cur = b.items[b.index];
-  placeCards(cur, [b.items[b.index + 1], b.items[b.index - 1]]);
   $("empty-msg").textContent = "這個資料夾沒有圖片或影片";
   $("empty").hidden = !!cur || !!b.loading || !b.exhausted || !!state.stats.scanning;
+  if (gridding()) return renderGrid();
+  $("view-count").textContent = "";
+  placeCards(cur, [b.items[b.index + 1], b.items[b.index - 1]]);
   const total = b.exhausted ? b.items.length : `${b.items.length}+`;
   setPath($("info"), cur
     ? `${cur.path} · ${fmtSize(cur.size)} · ${fmtDate(cur.mtime)}${cur.decision === "keep" ? " · ✓ 已保留" : ""} · ${b.index + 1}/${total}`
@@ -630,6 +722,25 @@ function endDrag(e) {
 }
 stage.addEventListener("pointerup", endDrag);
 stage.addEventListener("pointercancel", endDrag);
+
+// ---------- 滾輪 ----------
+
+// 滑鼠滾一格換一張;觸控板會連續送出很多小事件,一次滑動只換一張
+const wheel = { sum: 0, last: 0, stepped: 0, smooth: false };
+$("sort-view").addEventListener("wheel", (e) => {
+  if (e.ctrlKey || e.metaKey || gridding()) return; // 縮放,或捲動圖示
+  e.preventDefault();
+  if (drag || !e.deltaY || Math.abs(e.deltaX) > Math.abs(e.deltaY)) return;
+  const now = performance.now();
+  if (now - wheel.last > 150) { wheel.sum = 0; wheel.stepped = 0; wheel.smooth = false; }
+  wheel.last = now;
+  const notch = e.deltaMode !== 0 || Math.abs(e.deltaY) >= 100;
+  if (!notch) wheel.smooth = true;
+  wheel.sum += e.deltaY;
+  if (wheel.smooth ? wheel.stepped || Math.abs(wheel.sum) < 30 : now - wheel.stepped < 80) return;
+  wheel.stepped = now;
+  go(e.deltaY > 0 ? 1 : -1);
+}, { passive: false });
 
 // ---------- 垃圾桶 ----------
 
@@ -798,7 +909,14 @@ $("move-dialog").onclick = (e) => { if (e.target === $("move-dialog")) $("move-d
 
 document.addEventListener("keydown", (e) => {
   if (!$("trash-view").hidden || document.querySelector("dialog[open]") || e.metaKey || e.ctrlKey) return;
+  if (gridding()) {
+    const cols = getComputedStyle($("browse-grid")).gridTemplateColumns.split(" ").length;
+    const step = { ArrowLeft: -1, ArrowRight: 1, ArrowUp: -cols, ArrowDown: cols }[e.key];
+    if (step) { e.preventDefault(); gridSelect(state.browse.index + step); }
+    return; // Enter 和空白鍵由圖示按鈕自己處理,會打開單張
+  }
   if (browsing()) {
+    if (e.key === "Escape") return setView(state.lastGrid);
     if (e.key === "ArrowLeft" || e.key === "ArrowUp") { e.preventDefault(); go(-1); }
     else if (e.key === "ArrowRight" || e.key === "ArrowDown") { e.preventDefault(); go(1); }
     else if (e.key === " ") {
@@ -900,6 +1018,6 @@ api("/api/me").then((u) => {
 // iOS Safari 不理會 user-scalable=no,兩指縮放要在這裡擋
 document.addEventListener("gesturestart", (e) => e.preventDefault());
 
-document.body.classList.toggle("browse", browsing());
+applyView();
 setModeLabel();
 loadFolders().then(reload).catch((e) => toast(`連不上伺服器：${e.message}`));
