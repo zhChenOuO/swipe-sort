@@ -1,14 +1,18 @@
 import json
+import socket
 import tempfile
 import threading
+import time
 import unittest
 import urllib.error
 import urllib.request
 from http.server import ThreadingHTTPServer
 from pathlib import Path
+from unittest import mock
 
 from swipesort.auth import Auth
 from swipesort.core import Library
+from swipesort.jobs import Cancelled, Queue
 from swipesort.server import App, make_handler
 
 
@@ -82,6 +86,49 @@ class ServerTest(unittest.TestCase):
             self.req("/api/purge", {})
         self.assertEqual(cm.exception.code, 400)
 
+    def test_archive_passwords(self):
+        self.get_json("/api/archive-passwords", {"passwords": ["a", "b"]})
+        self.assertEqual(self.get_json("/api/archive-passwords"), {"passwords": ["a", "b"]})
+        self.assert_status(409, "/api/archive-passwords", {"passwords": "a"})
+        self.assert_status(400, "/api/queue?sort=size&after=x")
+
+    def test_trash_item(self):
+        self.get_json("/api/decide", {"path": "x.gif", "decision": "keep"})
+        self.assertFalse(self.get_json("/api/trash-item", {"path": "x.gif"})["pending"])
+        self.assertEqual(self.get_json("/api/trash")["items"][0]["path"], "x.gif")
+        self.cookie = None
+        self.assert_status(401, "/api/trash-item", {"path": "sub/v.mp4"})
+
+    def test_leaving_cancels_transcode(self):
+        """瀏覽器關掉連線後,排隊的要拿掉,做到一半的要停。"""
+        (self.app.lib.root / "a.avi").write_bytes(b"x")
+        (self.app.lib.root / "b.avi").write_bytes(b"x")
+        q = self.app.queues["video"] = Queue(1, 5)
+        started, stopped = [], threading.Event()
+
+        def fake(src, cache, cancelled):
+            started.append(src.name)
+            while not cancelled():
+                time.sleep(0.01)
+            stopped.set()
+            raise Cancelled
+
+        def ask(name):
+            c = socket.create_connection(self.srv.server_address)
+            c.sendall(f"GET /api/video?path={name} HTTP/1.1\r\nHost: x\r\nCookie: {self.cookie}\r\n\r\n".encode())
+            time.sleep(0.2)
+            return c
+        with mock.patch("swipesort.transcode.video", fake):
+            a, b = ask("a.avi"), ask("b.avi")
+            self.assertEqual(self.get_json("/api/jobs?path=b.avi")["ahead"], 1)
+            self.assertEqual(self.get_json("/api/jobs")["video"], {"running": 1, "waiting": 1, "limit": 5})
+            b.close()
+            time.sleep(0.8)
+            self.assertEqual(q.status()["waiting"], 0)
+            a.close()
+            self.assertTrue(stopped.wait(3))
+        self.assertEqual(started, ["a.avi"])
+
     def test_range(self):
         with self.req("/api/file?path=sub/v.mp4", headers={"Range": "bytes=10-19"}) as r:
             self.assertEqual(r.status, 206)
@@ -112,6 +159,8 @@ class ServerTest(unittest.TestCase):
         self.cookie = bob = self.login("bob", "bob-password")
         self.get_json("/api/queue")
         self.assert_status(403, "/api/users")
+        self.assert_status(403, "/api/archive-passwords")
+        self.assert_status(403, "/api/archive-passwords", {"passwords": []})
         for path in ("/api/users", "/api/users/delete", "/api/users/password"):
             self.assert_status(403, path, {"username": "admin", "password": "new-password"})
         self.cookie = admin

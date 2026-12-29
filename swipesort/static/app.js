@@ -18,16 +18,28 @@ const state = {
   expanded: new Set(JSON.parse(load("expanded", "[]") || "[]")),
   stats: {},
   mode: load("mode", "sort") === "browse" ? "browse" : "sort",
-  // 瀏覽模式的檢視方式:單張,或大(l)、中(m)、小(s)圖示
-  view: ["l", "m", "s"].includes(load("view", "single")) ? load("view", "single") : "single",
+  // 檢視方式:單張,或大(l)、中(m)、小(s)圖示
+  // 兩種模式各記各的
+  views: { browse: savedView("view"), sort: savedView("sort-view") },
+  get view() { return this.views[this.mode]; },
   lastGrid: "m",
+  order: load("order", "path"),
   // 瀏覽模式:可以前後翻,不做任何決定
   browse: { items: [], index: 0, after: "", exhausted: false, loading: null },
 };
 const browsing = () => state.mode === "browse";
-const gridding = () => browsing() && state.view !== "single";
+const gridding = () => state.view !== "single";
+// 目前模式正在看的清單
+const sortList = {
+  get items() { return state.queue; },
+  get index() { return state.pos; },
+  set index(i) { state.pos = i; },
+  get exhausted() { return state.exhausted; },
+};
+const list = () => (browsing() ? state.browse : sortList);
 const current = () => state.queue[state.pos];
 
+function savedView(k) { const v = load(k, "single"); return ["l", "m", "s"].includes(v) ? v : "single"; }
 function load(k, d) { try { return localStorage.getItem("swipe-sort:" + k) ?? d; } catch { return d; } }
 function save(k, v) { try { localStorage.setItem("swipe-sort:" + k, v); } catch {} }
 
@@ -221,6 +233,41 @@ function bump(path, folderDelta, trashDelta) {
   updateCounts();
 }
 
+// ---------- 排序 ----------
+
+// 下一頁從最後一個檔案之後開始,排序的依據(大小或時間)也要一起帶過去
+const orderField = () => state.order.replace("-", "");
+function pageQuery(l, limit) {
+  const p = new URLSearchParams({ folder: state.folder, after: l.after, limit, sort: state.order });
+  if (l.after && orderField() !== "path") p.set("key", l.afterKey);
+  return p;
+}
+function setAfter(l, items) {
+  if (!items.length) return;
+  const last = items[items.length - 1];
+  l.after = last.path;
+  l.afterKey = last[orderField()];
+}
+function compare(a, b) {
+  const f = orderField();
+  const cmp = (x, y) => (x < y ? -1 : x > y ? 1 : 0);
+  const byName = a.arc ? a.index - b.index : cmp(a.path, b.path); // 壓縮檔裡的編號就是檔名順序
+  return (f === "path" ? byName : cmp(a[f], b[f]) || byName) * (state.order.startsWith("-") ? -1 : 1);
+}
+
+$("sort-by").value = state.order;
+if (!$("sort-by").value) $("sort-by").value = state.order = "path";
+$("sort-by").onchange = (e) => {
+  state.order = e.target.value;
+  save("order", state.order);
+  const b = state.browse;
+  if (!browsing() || !b.arc) return reload();
+  b.items = [...b.items].sort(compare);
+  b.index = 0;
+  b.parentStale = true; // 外面的清單是舊的順序,離開時重新載入
+  render();
+};
+
 // ---------- 佇列 ----------
 
 function resetQueue() {
@@ -233,27 +280,138 @@ function resetQueue() {
   return refill();
 }
 
-function refill() {
-  if (state.loading || state.exhausted || state.queue.length - state.pos >= 8) return state.loading;
+function refill(more = false) {
+  if (state.loading || state.exhausted || (!more && state.queue.length - state.pos >= 8)) return state.loading;
+  const limit = gridding() ? 100 : 30;
   const folder = state.folder;
-  state.loading = api(`/api/queue?folder=${encodeURIComponent(folder)}&after=${encodeURIComponent(state.after)}&limit=30`)
+  const queue = state.queue;
+  state.loading = api(`/api/queue?${pageQuery(state, limit)}`)
     .then(({ items }) => {
-      if (folder !== state.folder) return;
+      if (folder !== state.folder || queue !== state.queue) return; // 已經換資料夾或換排序
       const have = new Set(state.queue.map((i) => i.path));
       state.queue.push(...items.filter((i) => !have.has(i.path)));
-      if (items.length) state.after = items[items.length - 1].path;
-      if (items.length < 30) state.exhausted = true;
+      setAfter(state, items);
+      if (items.length < limit) state.exhausted = true;
       state.loading = null;
       render();
     })
-    .catch((e) => { state.loading = null; toast(`讀取失敗：${e.message}`); });
+    .catch((e) => { state.loading = null; loadFailed(e); });
   return state.loading;
 }
 
-function preload() {
-  for (const it of state.queue.slice(state.pos + 1, state.pos + 5)) {
-    if (it.kind === "image" && !it._pre) { it._pre = new Image(); it._pre.src = itemUrl(it, PREVIEW); }
+// ---------- 連線 ----------
+
+// 瀏覽器對同一台伺服器最多同時開 6 條連線。只把元素移出畫面,下載不會停,
+// 會擋住後面的清單和圖片,所以不要的下載要主動取消
+function discard(el) {
+  for (const v of el.querySelectorAll("video")) stopVideo(v);
+  for (const img of el.querySelectorAll("img")) {
+    if (img.dataset.src) thumbs.cancel(img);
+    else if (!img.complete) { img.onerror = null; img.removeAttribute("src"); }
   }
+  el.remove();
+}
+function stopVideo(v) {
+  if (!v.hasAttribute("src")) return;
+  v.pause();
+  v.onerror = null;
+  v.removeAttribute("src");
+  v.load();
+}
+
+// 圖示的縮圖:只載入看得到的,一次最多 4 張,留連線給清單和操作
+const thumbs = {
+  waiting: new Set(),
+  busy: new Set(),
+  over: new Set(), // 超過上限、先不排的
+  limit: 100,
+  seen: new IntersectionObserver((entries) => {
+    for (const { target, isIntersecting } of entries) {
+      thumbs.waiting.delete(target);
+      thumbs.over.delete(target);
+      if (isIntersecting) thumbs.waiting.add(target); // 捲過去的就不排了
+    }
+    for (const img of thumbs.waiting) {
+      if (thumbs.waiting.size <= thumbs.limit) break;
+      thumbs.waiting.delete(img); // 最早排的離現在的畫面最遠
+      thumbs.over.add(img);
+    }
+    thumbs.next();
+  }, { root: $("browse-grid"), rootMargin: "300px" }),
+  next() {
+    if (!this.waiting.size && this.over.size) {
+      for (const img of [...this.over].slice(-this.limit)) { this.over.delete(img); this.waiting.add(img); }
+    }
+    showJobsSoon();
+    for (const img of this.waiting) {
+      if (this.busy.size >= 4) return;
+      this.waiting.delete(img);
+      this.seen.unobserve(img);
+      this.busy.add(img);
+      img.src = img.dataset.src;
+    }
+  },
+  done(img) { if (this.busy.delete(img)) this.next(); },
+  cancel(img) {
+    this.seen.unobserve(img);
+    this.waiting.delete(img);
+    this.over.delete(img);
+    if (!this.busy.delete(img)) return;
+    img.onerror = null;
+    img.removeAttribute("src");
+  },
+};
+
+// 預先載入後面幾張大圖。停下來才開始,已經翻過去的就取消
+const preloaded = new Map();
+let preloadTimer;
+function preloadAround(items, index) {
+  const want = items.slice(index, index + 5).filter((i) => i.kind === "image").map((i) => itemUrl(i, PREVIEW));
+  for (const [url, img] of preloaded) {
+    if (want.includes(url)) continue;
+    if (!img.complete) img.removeAttribute("src");
+    preloaded.delete(url);
+  }
+  clearTimeout(preloadTimer);
+  preloadTimer = setTimeout(() => {
+    for (const url of want.slice(items[index]?.kind === "image" ? 1 : 0)) {
+      if (preloaded.has(url)) continue;
+      const img = new Image();
+      img.onload = img.onerror = showJobsSoon;
+      img.src = url;
+      preloaded.set(url, img);
+    }
+    showJobsSoon();
+  }, 250);
+}
+
+// ---------- 排隊狀態 ----------
+
+// 有東西在載入超過 1 秒才顯示,並且每 1.5 秒更新
+let jobsTimer = null;
+const pendingImages = () => thumbs.waiting.size + thumbs.over.size + thumbs.busy.size
+  + [...preloaded.values(), ...stage.querySelectorAll(".card:not(.gone) img")].filter((i) => !i.complete).length;
+const waitingVideo = () => {
+  const v = topCard()?.querySelector("video");
+  return v?.hasAttribute("src") && v.readyState < 2 && !NATIVE_VIDEO.test(topCard().dataset.path) ? v : null;
+};
+function showJobsSoon() { jobsTimer ??= setTimeout(showJobs, 1000); }
+async function showJobs() {
+  const video = waitingVideo();
+  const images = pendingImages();
+  const parts = images ? [`圖片 ${images}`] : [];
+  if (video) {
+    const path = topCard().dataset.path;
+    try {
+      const { video: s, ahead } = await api(`/api/jobs?${q(path)}`);
+      parts.push(`轉檔 ${s.running}${s.waiting ? `，排隊 ${s.waiting}/${s.limit}` : ""}`);
+      const k = topCard()?.dataset.path === path && video.readyState < 2 && topCard().querySelector(".kind");
+      if (k) k.textContent = ahead ? `影片 · 排隊中，前面還有 ${ahead} 個` : "影片 · 轉檔中…";
+    } catch { /* 只是顯示用的,下次再試 */ }
+  }
+  $("jobs").hidden = !parts.length;
+  $("jobs").textContent = parts.length ? `⏳ ${parts.join(" · ")}` : "";
+  jobsTimer = parts.length ? setTimeout(showJobs, 1500) : null;
 }
 
 // ---------- 卡片 ----------
@@ -273,7 +431,7 @@ function makeCard(item) {
   };
   if (item.kind === "video") {
     const v = document.createElement("video");
-    v.src = videoUrl(item.path);
+    v.dataset.src = videoUrl(item.path); // 輪到這張才載入
     v.poster = previewUrl(item.path, PREVIEW);
     v.playsInline = true;
     v.loop = true;
@@ -284,7 +442,7 @@ function makeCard(item) {
     const converting = !NATIVE_VIDEO.test(item.path);
     k.textContent = converting ? "影片 · 轉檔中…" : "影片 · 載入中…";
     v.onloadeddata = () => { k.textContent = converting ? "影片（預覽版）" : "影片"; };
-    v.onerror = () => { k.remove(); fail("這個影片沒辦法播放，還是可以滑"); };
+    v.failed = () => { k.remove(); fail("這個影片沒辦法播放，或排隊已滿"); };
     card.append(v, k);
   } else if (item.kind === "archive") {
     const d = document.createElement("div");
@@ -319,33 +477,51 @@ function placeCards(cur, neighbors) {
   const existing = new Map([...stage.querySelectorAll(".card:not(.gone)")].map((c) => [c.dataset.path, c]));
   const curEl = cur && (existing.get(cur.path) || makeCard(cur));
   const backEls = neighbors.filter(Boolean).map((it) => existing.get(it.path) || makeCard(it));
-  for (const c of existing.values()) if (c !== curEl && !backEls.includes(c)) c.remove();
-  for (const b of backEls) { b.classList.add("back"); b.querySelector("video")?.pause(); stage.prepend(b); }
+  for (const c of existing.values()) if (c !== curEl && !backEls.includes(c)) discard(c);
+  for (const b of backEls) { b.classList.add("back"); const v = b.querySelector("video"); if (v) stopVideo(v); stage.prepend(b); }
   if (curEl) {
     curEl.classList.remove("back", "snap");
     curEl.style.transform = "";
     stage.insertBefore(curEl, stage.querySelector(".card.gone"));
     const v = curEl.querySelector("video");
-    if (v) { v.muted = state.muted; v.play().catch(() => {}); }
+    if (v) {
+      v.muted = state.muted;
+      if (!v.hasAttribute("src")) { v.onerror = v.failed; v.src = v.dataset.src; showJobsSoon(); }
+      v.play().catch(() => {}); }
   }
   rendered = cur?.path ?? null;
   bindVideo();
 }
 
+function loadFailed(e) {
+  toast(`讀取失敗：${e.message}`);
+  $("empty-msg").textContent = "讀取失敗，請重新整理網頁";
+}
+
+function showEmpty(cur, exhausted, text) {
+  const loading = !exhausted || !!state.stats.scanning;
+  $("empty").hidden = !!cur;
+  $("empty").classList.toggle("loading", loading);
+  $("empty-msg").textContent = loading ? "載入中…" : text;
+}
+
 function render() {
+  $("arc-close").hidden = !(browsing() && state.browse.arc);
+  $("arc-close").title = state.browse.arc ?? "";
   if (browsing()) return renderBrowse();
   // 處理完最後一個時,退回前面跳過、還沒決定的
   if (state.exhausted) state.pos = Math.min(state.pos, Math.max(0, state.queue.length - 1));
   const cur = current();
-  placeCards(cur, [state.queue[state.pos + 1], state.queue[state.pos - 1]]);
-  $("empty-msg").textContent = "這個資料夾已經整理完了 🎉";
-  $("empty").hidden = !!cur || !!state.loading || !state.exhausted || !!state.stats.scanning;
+  showEmpty(cur, state.exhausted, "這個資料夾已經整理完了 🎉");
   setPath($("info"), cur ? `${cur.path} · ${fmtSize(cur.size)} · ${fmtDate(cur.mtime)}` : "");
   for (const id of ["trash-action", "keep-action"]) $(id).disabled = !cur;
   $("prev-action").disabled = state.pos <= 0;
   $("next-action").disabled = !cur || (state.pos >= state.queue.length - 1 && state.exhausted);
+  if (gridding()) { renderGrid(); refill(); return; }
+  $("view-count").textContent = "";
+  placeCards(cur, [state.queue[state.pos + 1], state.queue[state.pos - 1]]);
   renderStrip();
-  preload();
+  preloadAround(state.queue, state.pos);
   refill();
 }
 
@@ -391,6 +567,13 @@ function fillStrip(...els) {
   const strip = $("strip");
   const focused = strip.contains(document.activeElement);
   strip.replaceChildren(...els);
+  // 已經不在縮圖列、又還沒載入完的,不用再等
+  for (const [src, img] of thumbImgs) {
+    if (img.complete || strip.contains(img)) continue;
+    img.onerror = null;
+    img.removeAttribute("src");
+    thumbImgs.delete(src);
+  }
   if (focused) strip.querySelector(".cur")?.focus();
 }
 
@@ -469,7 +652,7 @@ async function decide(decision, target) {
       : `translate(${dir * 150}%, 0) rotate(${dir * 25}deg)`;
     card.style.opacity = "0";
     card.querySelector("video")?.pause();
-    setTimeout(() => card.remove(), 260);
+    setTimeout(() => discard(card), 260);
   }
   bump(item.path, -1, decision === "trash" ? 1 : 0);
   const entry = { item, decision };
@@ -481,7 +664,7 @@ async function decide(decision, target) {
     const r = await api("/api/decide", { path: item.path, decision, target });
     if (decision === "move") toast(`已搬到 ${parentOf(r.trash_path) || "根目錄"}`);
     entry.trash_path = r.trash_path;
-    if (state.history.at(-1) === entry) renderStrip();
+    if (state.history.at(-1) === entry && !browsing()) renderStrip();
   } catch (e) {
     toast(`沒處理成功：${e.message}`);
     state.history = state.history.filter((h) => h !== entry);
@@ -503,12 +686,14 @@ async function undo() {
       const what = item.undone === "trash" ? "從垃圾桶救回" : "取消保留";
       toast(`已整批${what}（${item.batch} 個）${item.failed?.length ? `，${item.failed.length} 個失敗` : ""}`);
       await loadFolders();
-      return resetQueue();
+      return browsing() && state.browse.arc ? undefined : reload();
     }
     if (top?.item?.path === item.path) state.history.pop();
     const label = { trash: "已從垃圾桶救回", keep: "已取消保留", move: "已搬回原位" }[item.undone];
     const inFolder = !state.folder || item.path.startsWith(state.folder + "/");
-    if (inFolder && item.kind) {
+    if (browsing()) {
+      if (inFolder && item.kind) browseRestored(item);
+    } else if (inFolder && item.kind && item.pending) {
       // 插在目前的位置,還原後馬上看到它,下一張就是剛才在看的
       const old = state.queue.findIndex((i) => i.path === item.path);
       if (old >= 0) state.queue.splice(old, 1);
@@ -525,9 +710,51 @@ async function undo() {
 
 // ---------- 瀏覽模式 ----------
 
+// 瀏覽模式的刪除:已經保留的也可以刪
+async function browseTrash(item) {
+  const b = state.browse;
+  if (state.busy) return;
+  state.busy = true;
+  try {
+    const r = await api("/api/trash-item", { path: item.path });
+    state.history.push({ item, decision: "trash", trash_path: r.trash_path });
+    bump(item.path, r.pending ? -1 : 0, 1);
+    const i = b.items.indexOf(item);
+    b.items.splice(i, 1);
+    if (i < b.index) b.index--;
+    b.index = Math.max(0, Math.min(b.index, b.items.length - 1));
+    if (b === state.browse && browsing()) render();
+    toast(`已移到垃圾桶：${baseName(item.path)}（按右鍵可以還原）`);
+    refreshFoldersSoon();
+  } catch (e) {
+    toast(`沒刪除成功：${e.message}`);
+  } finally {
+    state.busy = false;
+  }
+}
+
+// 還原後放回瀏覽清單原本的位置
+function browseRestored(item) {
+  const b = state.browse.parent ?? state.browse;
+  const old = b.items.findIndex((i) => i.path === item.path);
+  const entry = { path: item.path, kind: item.kind, size: item.size, mtime: item.mtime, decision: item.decision };
+  if (old >= 0) b.items.splice(old, 1, entry);
+  else {
+    let i = b.items.findIndex((x) => compare(x, entry) > 0);
+    if (i < 0) {
+      if (!b.exhausted) return; // 還沒載入到那裡,捲下去就會看到
+      i = b.items.length;
+    }
+    b.items.splice(i, 0, entry);
+    b.index = i;
+  }
+  render();
+}
+
 function reload() {
+  dropGrid();
   rendered = null;
-  stage.querySelectorAll(".card").forEach((c) => c.remove());
+  stage.querySelectorAll(".card").forEach(discard);
   return browsing() ? resetBrowse() : resetQueue();
 }
 
@@ -554,22 +781,24 @@ async function openArchive(path) {
     const { items, mtime, files } = await api(`/api/archive?${q(path)}`);
     if (parent !== state.browse || !browsing()) return; // 等待時已經換到別的地方
     const usable = items.filter((i) => !i.encrypted);
-    if (!usable.length) return toast(items.length ? "這個壓縮檔需要密碼" : `壓縮檔裡沒有圖片（共 ${files} 個檔案）`);
+    if (!usable.length) return toast(items.length ? "這個壓縮檔需要密碼，密碼清單裡沒有符合的" : `壓縮檔裡沒有圖片（共 ${files} 個檔案）`);
     const locked = items.length - usable.length;
     toast(locked ? `${locked} 張圖片需要密碼，沒有列出` : `${usable.length} 張圖片`);
     state.browse = {
       parent, arc: path, view: state.view, index: 0, after: "", exhausted: true, loading: null,
       items: usable.map((i) => ({ arc: path, index: i.index, path: `${path}/${i.name}`, kind: "image", size: i.size, mtime })),
     };
+    state.browse.items.sort(compare);
     setView(state.view === "single" ? state.lastGrid : state.view);
   } catch (e) { toast(e.message); }
 }
 
 function closeArchive() {
-  const { parent, view } = state.browse;
+  const { parent, view, parentStale } = state.browse;
   if (!parent) return;
   state.browse = parent;
   setView(view);
+  if (parentStale) reload();
 }
 $("arc-close").onclick = closeArchive;
 
@@ -584,31 +813,34 @@ function applyView() {
 }
 
 function setView(view) {
-  state.view = view;
-  save("view", view);
+  state.views[state.mode] = view;
+  save(browsing() ? "view" : "sort-view", view);
   applyView();
   render();
-  if (gridding()) gridSelect(state.browse.index);
+  if (gridding()) gridSelect(list().index);
+  else dropGrid();
 }
 $("view-bar").onclick = (e) => { if (e.target.dataset.view) setView(e.target.dataset.view); };
 
-function makeIcon(it, i) {
+function makeIcon(it) {
   const el = document.createElement("button");
+  el.item = it;
   el.className = "icon";
   el.type = "button";
   el.title = it.path;
   const pic = document.createElement("div");
   pic.className = "pic";
   const img = document.createElement("img");
-  img.loading = "lazy";
   img.alt = "";
   img.draggable = false;
-  img.onerror = () => img.replaceWith(it.kind === "video" ? "🎬" : "🖼");
+  img.onload = () => thumbs.done(img);
+  img.onerror = () => { thumbs.done(img); img.replaceWith(it.kind === "video" ? "🎬" : "🖼"); };
   if (it.kind === "archive") {
     pic.append("📦");
   } else {
-    img.src = itemUrl(it, state.view === "s" ? 200 : 400);
+    img.dataset.src = itemUrl(it, state.view === "s" ? 200 : 400);
     pic.append(img);
+    thumbs.seen.observe(img);
   }
   const name = document.createElement("div");
   name.className = "name";
@@ -624,54 +856,74 @@ function makeIcon(it, i) {
   if (it.kind === "video") mark("vid", "▶");
   el.setAttribute("aria-label", name.textContent);
   el.onclick = () => {
-    gridSelect(i);
+    gridSelect(iconIndex(el));
     it.kind === "archive" ? openArchive(it.path) : setView("single");
   };
   return el;
 }
 
-// 只補上新載入的圖示;換資料夾或換大小時才整個重建
+// 整理模式和瀏覽模式共用同一套圖示。items 的陣列換掉時(換資料夾)整個重建,
+// 其他時候只補上新的、拿掉不在的,已經載好的縮圖不會重來
 let gridOf = {};
 function renderGrid() {
-  const b = state.browse;
+  const { items, exhausted } = list();
   const grid = $("browse-grid");
   placeCards(undefined, []);
-  if (gridOf.b !== b || gridOf.view !== state.view) {
-    grid.replaceChildren();
+  preloadAround([], 0);
+  if (gridOf.items !== items || gridOf.view !== state.view) {
+    [...grid.children].forEach(discard);
     grid.className = state.view;
     grid.scrollTop = 0;
-    gridOf = { b, view: state.view };
+    gridOf = { items, view: state.view };
   }
-  const n = grid.childElementCount;
-  grid.append(...b.items.slice(n).map((it, k) => makeIcon(it, n + k)));
-  grid.hidden = !b.items.length;
-  $("view-count").textContent = `${b.items.length}${b.exhausted ? "" : "+"} 個`;
-  if (!grid.querySelector(".cur")) grid.children[b.index]?.classList.add("cur");
+  const focused = grid.contains(document.activeElement);
+  const have = new Set(items);
+  for (const el of [...grid.children]) if (!have.has(el.item)) discard(el);
+  let el = grid.firstElementChild;
+  for (const it of items) {
+    if (el?.item === it) el = el.nextElementSibling;
+    else grid.insertBefore(makeIcon(it), el);
+  }
+  grid.hidden = !items.length;
+  $("view-count").textContent = `${items.length}${exhausted ? "" : "+"} 個`;
+  const cur = markCur();
+  if (focused && !grid.contains(document.activeElement)) cur?.focus();
   gridMore();
+}
+
+function dropGrid() {
+  [...$("browse-grid").children].forEach(discard);
+  gridOf = {};
+}
+
+function markCur() {
+  const grid = $("browse-grid");
+  const cur = grid.children[list().index];
+  const old = grid.querySelector(".cur");
+  if (old !== cur) { old?.classList.remove("cur"); cur?.classList.add("cur"); }
+  return cur;
 }
 
 function gridMore() {
   const g = $("browse-grid");
-  if (gridding() && g.scrollHeight - g.scrollTop - g.clientHeight < 800) browseMore();
+  if (gridding() && g.scrollHeight - g.scrollTop - g.clientHeight < 800) browsing() ? browseMore() : refill(true);
 }
 $("browse-grid").addEventListener("scroll", gridMore, { passive: true });
 
+const iconIndex = (el) => [...$("browse-grid").children].indexOf(el);
+
 // 用 Tab 移動時,選取框跟著焦點走
 $("browse-grid").addEventListener("focusin", (e) => {
-  const i = [...$("browse-grid").children].indexOf(e.target.closest(".icon"));
-  if (i < 0 || i === state.browse.index) return;
-  $("browse-grid").querySelector(".cur")?.classList.remove("cur");
-  e.target.classList.add("cur");
-  state.browse.index = i;
+  const i = iconIndex(e.target.closest(".icon"));
+  if (i < 0) return;
+  list().index = i;
+  markCur();
 });
 
 function gridSelect(i) {
-  const b = state.browse;
-  const grid = $("browse-grid");
-  b.index = Math.max(0, Math.min(i, b.items.length - 1));
-  grid.querySelector(".cur")?.classList.remove("cur");
-  const el = grid.children[b.index];
-  el?.classList.add("cur");
+  const l = list();
+  l.index = Math.max(0, Math.min(i, l.items.length - 1));
+  const el = markCur();
   el?.focus({ preventScroll: true });
   el?.scrollIntoView({ block: "nearest" });
 }
@@ -686,26 +938,23 @@ function browseMore() {
   const b = state.browse;
   if (b.loading || b.exhausted) return b.loading;
   const folder = state.folder;
-  b.loading = api(`/api/list?folder=${encodeURIComponent(folder)}&after=${encodeURIComponent(b.after)}&limit=100`)
+  b.loading = api(`/api/list?${pageQuery(b, 100)}`)
     .then(({ items }) => {
       if (folder !== state.folder || b !== state.browse) return;
       b.items.push(...items);
-      if (items.length) b.after = items[items.length - 1].path;
+      setAfter(b, items);
       if (items.length < 100) b.exhausted = true;
       b.loading = null;
       render();
     })
-    .catch((e) => { b.loading = null; toast(`讀取失敗：${e.message}`); });
+    .catch((e) => { b.loading = null; loadFailed(e); });
   return b.loading;
 }
 
 function renderBrowse() {
   const b = state.browse;
   const cur = b.items[b.index];
-  $("arc-close").hidden = !b.arc;
-  $("arc-close").title = b.arc ?? "";
-  $("empty-msg").textContent = "這個資料夾沒有圖片或影片";
-  $("empty").hidden = !!cur || !!b.loading || !b.exhausted || !!state.stats.scanning;
+  showEmpty(cur, b.exhausted, "這個資料夾沒有圖片或影片");
   if (gridding()) return renderGrid();
   $("view-count").textContent = "";
   placeCards(cur, [b.items[b.index + 1], b.items[b.index - 1]]);
@@ -729,9 +978,7 @@ function renderBrowse() {
     t.onclick = () => go(i - b.index);
     return t;
   }));
-  for (const it of b.items.slice(b.index + 1, b.index + 4)) {
-    if (it.kind === "image" && !it._pre) { it._pre = new Image(); it._pre.src = itemUrl(it, PREVIEW); }
-  }
+  preloadAround(b.items, b.index);
   if (b.index >= b.items.length - 10) browseMore();
 }
 
@@ -752,11 +999,77 @@ function go(delta) {
     card.style.transform = `translate(${delta > 0 ? -110 : 110}%, 0)`;
     card.style.opacity = "0";
     card.querySelector("video")?.pause();
-    setTimeout(() => card.remove(), 260);
+    setTimeout(() => discard(card), 260);
   }
   if (browsing()) b.index = ni; else state.pos = ni;
   render();
 }
+
+// ---------- 右鍵選單 ----------
+
+const menu = $("item-menu");
+
+function openMenu(x, y) {
+  const item = list().items[list().index];
+  if (!item || item.arc || item.kind === "archive") return false; // 壓縮檔只能看
+  const options = browsing()
+    ? [["✕ 刪除（移到垃圾桶）", () => browseTrash(item), "bad"], ["↶ 還原上一步", undo]]
+    : [["✓ 保留", () => decide("keep")], ["✕ 刪除（移到垃圾桶）", () => decide("trash"), "bad"],
+      ["📁 搬移…", openMove], ["↶ 還原上一步", undo]];
+  menu.replaceChildren(...options.map(([text, fn, cls]) => {
+    const b = document.createElement("button");
+    b.type = "button";
+    b.setAttribute("role", "menuitem");
+    b.className = cls ?? "";
+    b.textContent = text;
+    b.onclick = () => { closeMenu(); fn(); };
+    return b;
+  }));
+  menu.returnTo = document.activeElement;
+  menu.hidden = false;
+  menu.style.left = `${Math.max(4, Math.min(x, innerWidth - menu.offsetWidth - 4))}px`;
+  menu.style.top = `${Math.max(4, Math.min(y, innerHeight - menu.offsetHeight - 4))}px`;
+  menu.firstElementChild.focus({ preventScroll: true });
+  return true;
+}
+
+function closeMenu() {
+  if (menu.hidden) return;
+  const inside = menu.contains(document.activeElement);
+  menu.hidden = true;
+  if (inside && menu.returnTo?.isConnected) menu.returnTo.focus({ preventScroll: true });
+}
+
+$("sort-view").addEventListener("contextmenu", (e) => {
+  const icon = e.target.closest(".icon");
+  if (!icon && !e.target.closest("#stage")) return;
+  if (drag) { // 觸控長按或 Ctrl+點擊會先開始拖曳
+    drag.card.style.transform = "";
+    drag = null;
+    dragging = false;
+    stage.classList.remove("dragging");
+  }
+  if (icon) gridSelect(iconIndex(icon));
+  // 用鍵盤的選單鍵打開時沒有滑鼠位置
+  const r = (icon ?? stage).getBoundingClientRect();
+  const byKey = !e.clientX && !e.clientY;
+  if (openMenu(byKey ? r.left + r.width / 2 : e.clientX, byKey ? r.top + r.height / 2 : e.clientY)) e.preventDefault();
+});
+document.addEventListener("pointerdown", (e) => { if (!menu.contains(e.target)) closeMenu(); }, true);
+$("browse-grid").addEventListener("scroll", closeMenu, { passive: true });
+addEventListener("resize", closeMenu);
+menu.onkeydown = (e) => {
+  e.stopPropagation(); // 不要觸發整頁的快捷鍵
+  const move = { ArrowDown: 1, ArrowUp: -1 }[e.key];
+  if (move) {
+    e.preventDefault();
+    const all = [...menu.children];
+    all[(all.indexOf(document.activeElement) + move + all.length) % all.length].focus();
+  } else if (e.key === "Escape" || e.key === "Tab") {
+    e.preventDefault();
+    closeMenu();
+  }
+};
 
 // ---------- 拖曳 ----------
 
@@ -1026,11 +1339,12 @@ document.addEventListener("keydown", (e) => {
   // 用鍵盤把焦點移到按鈕上時,空白鍵和 Enter 是按下那個按鈕
   if ((e.key === " " || e.key === "Enter") && e.target.matches?.("button:focus-visible")) return;
   if (gridding()) {
-    if (e.key === "Escape") return closeArchive();
+    if (e.key === "Escape") return browsing() ? closeArchive() : undefined;
     const cols = getComputedStyle($("browse-grid")).gridTemplateColumns.split(" ").length;
     const step = { ArrowLeft: -1, ArrowRight: 1, ArrowUp: -cols, ArrowDown: cols }[e.key];
-    if (step) { e.preventDefault(); gridSelect(state.browse.index + step); }
-    return; // Enter 和空白鍵由圖示按鈕自己處理,會打開單張
+    if (step) { e.preventDefault(); gridSelect(list().index + step); return; }
+    // 整理模式的 D、K 等按鍵照常作用在選到的圖示。Enter 和空白鍵由圖示按鈕自己處理,會打開單張
+    if (browsing() || e.key === " ") return;
   }
   if (browsing()) {
     if (e.key === "Escape") return setView(state.lastGrid);
@@ -1044,7 +1358,8 @@ document.addEventListener("keydown", (e) => {
     }
     return;
   }
-  if (e.key === "ArrowLeft") { e.preventDefault(); go(-1); }
+  if (e.key === "Escape") setView(state.lastGrid);
+  else if (e.key === "ArrowLeft") { e.preventDefault(); go(-1); }
   else if (e.key === "ArrowRight") { e.preventDefault(); go(1); }
   else if (e.key === "d" || e.key === "D" || e.key === "Delete") { e.preventDefault(); decide("trash"); }
   else if (e.key === "k" || e.key === "K") { e.preventDefault(); decide("keep"); }
@@ -1110,7 +1425,17 @@ $("account-btn").onclick = () => {
   if (!me) return;
   accountMsg("");
   $("account-dialog").showModal();
-  if (me.admin) loadUsers().catch((e) => accountMsg(e.message, true));
+  if (me.admin) Promise.all([loadUsers(), loadArchivePasswords()]).catch((e) => accountMsg(e.message, true));
+};
+
+async function loadArchivePasswords() {
+  const { passwords } = await api("/api/archive-passwords");
+  $("arcpw-form").elements.passwords.value = passwords.join("\n");
+}
+$("arcpw-form").onsubmit = (e) => {
+  e.preventDefault();
+  const passwords = e.target.elements.passwords.value.split(/\r?\n/).filter(Boolean);
+  accountDo("/api/archive-passwords", { passwords }, `已儲存 ${new Set(passwords).size} 個密碼`);
 };
 $("account-close").onclick = () => $("account-dialog").close();
 $("logout-btn").onclick = async () => {
@@ -1131,7 +1456,7 @@ $("user-form").onsubmit = async (e) => {
 api("/api/me").then((u) => {
   me = u;
   $("account-name").textContent = $("account-title").textContent = u.username;
-  $("users-section").hidden = !u.admin;
+  $("users-section").hidden = $("arcpw-form").hidden = !u.admin;
 }).catch(() => {});
 
 // iOS Safari 不理會 user-scalable=no,兩指縮放要在這裡擋

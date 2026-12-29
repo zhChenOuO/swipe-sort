@@ -7,11 +7,11 @@ import zipfile
 from pathlib import Path
 from unittest import mock
 
-from swipesort import archive
-from swipesort.archive import ArchiveError, Archives, _parse_rar, listing
+from swipesort import archive, sandbox
+from swipesort.archive import ArchiveError, Archives, Passwords, _parse_rar, listing
 from swipesort.core import Library, SwipeError, archive_kind
 
-SEVEN = archive._which("7z")
+SEVEN = sandbox.which("7z")
 DATA = {f"p{n}.jpg": random.Random(n).randbytes(3000 + n) for n in (1, 2, 10)}
 DATA["sub/p1.jpg"] = b"other"
 
@@ -115,6 +115,39 @@ class ArchiveTest(unittest.TestCase):
         with self.assertRaises(ArchiveError):
             listing(self.seven("-psecret", "-mhe=on", name="h.7z"))
         self.assertTrue(self.arc.items(self.seven("-psecret", name="p.zip"))["items"][0]["encrypted"])
+
+    @unittest.skipUnless(SEVEN, "需要 7z")
+    def test_password_list(self):
+        pws = Passwords(self.base)
+        arc = self.arc = Archives(self.base / "cache", pws)
+        cases = {"a.7z": ["-ms=on"], "b.7z": ["-ms=off"], "h.7z": ["-mhe=on"], "c.zip": [], "d.zip": ["-mem=AES256"]}
+        files = [self.seven("-ppass 1" if n.endswith("zip") else "-ppässword 1", *a, name=n) for n, a in cases.items()]
+        with self.assertRaises(ArchiveError):
+            arc.items(files[2])
+        pws.set(["wrong", "-x", "pässword 1", "pass 1", "wrong", ""])
+        self.assertEqual(pws.items, ("wrong", "-x", "pässword 1", "pass 1"))
+        self.assertEqual(Passwords(self.base).items, pws.items)
+        self.assertEqual(pws.path.stat().st_mode & 0o777, 0o600)
+        for f in files:
+            with self.subTest(f.name):
+                self.check_all(f)
+        self.assertEqual(arc.dir.stat().st_mode & 0o777, 0o700)
+        pws.set([])  # 拿掉密碼後就不能再看,快取裡有也一樣
+        with self.assertRaises(ArchiveError):
+            arc.image(files[0], 0)
+        for bad in ("x", [1], ["a\nb"], ["x" * 200], [str(i) for i in range(300)]):
+            with self.assertRaises(ArchiveError):
+                pws.set(bad)
+
+    @unittest.skipUnless(SEVEN, "需要 7z")
+    def test_password_is_not_on_command_line(self):
+        p = self.seven("-ptopsecret")
+        pws = Passwords(self.base)
+        pws.set(["topsecret"])
+        with mock.patch.object(archive.subprocess, "Popen", wraps=subprocess.Popen) as popen:
+            Archives(self.base / "cache", pws).image(p, 0)
+        self.assertGreater(popen.call_count, 1)
+        self.assertNotIn("topsecret", str(popen.call_args_list))
 
     def test_parse_rar(self):
         files, solid = _parse_rar(

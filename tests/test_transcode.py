@@ -1,10 +1,13 @@
 import json
 import subprocess
 import tempfile
+import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
-from swipesort import transcode
+from swipesort import sandbox, transcode
+from swipesort.jobs import Cancelled
 from swipesort.preview import preview
 
 
@@ -48,6 +51,55 @@ class TranscodeTest(unittest.TestCase):
         src.write_bytes(b"not a video")
         self.assertIsNone(transcode.video(src, self.base / "cache"))
         self.assertTrue(list((self.base / "cache").rglob("*.fail")))
+
+    def test_playlist_named_avi_cannot_read_other_files(self):
+        other = self.make("secret.mp4", "-c:v", "libx264", "-pix_fmt", "yuv420p", "-an")
+        for name, text in {"x.avi": f"ffconcat version 1.0\nfile '{other}'\n",
+                           "y.avi": f"#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXTINF:2,\n{other}\n#EXT-X-ENDLIST\n"}.items():
+            (self.base / name).write_text(text)
+            self.assertIsNone(transcode.video(self.base / name, self.base / "cache"))
+
+    def test_without_sandbox(self):
+        src = self.make("e.avi", "-c:v", "mpeg4", "-an")
+        with mock.patch.object(sandbox, "usable", return_value=False):
+            self.assertIsNotNone(transcode.video(src, self.base / "cache"))
+
+    @unittest.skipUnless(transcode.FFMPEG and sandbox.usable(transcode.FFMPEG), "需要 bwrap")
+    def test_sandbox_hides_files(self):
+        src = self.make("f.avi", "-c:v", "mpeg4", "-an")
+        r = transcode._run("/usr/bin/ls", [str(self.base), "/home"], src, 10)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertEqual(transcode._run("/usr/bin/ls", ["/in"], src, 10).stdout, b"media.avi\n")
+        transcode.video(src, self.base / "cache")
+        self.assertEqual(list((self.base / "cache").rglob(".ffmpeg-*")), [])
+
+    def test_cancel_stops_ffmpeg_and_can_retry(self):
+        src = self.make("g.avi", "-c:v", "mpeg4", "-an")
+        t = time.monotonic()
+        with self.assertRaises(Cancelled):
+            transcode._exec(["sleep", "30"], 60, lambda: True)
+        self.assertLess(time.monotonic() - t, 3)
+        with mock.patch.object(transcode, "_exec", side_effect=Cancelled), self.assertRaises(Cancelled):
+            transcode.video(src, self.base / "cache")
+        self.assertEqual(list((self.base / "cache").rglob("*.fail")), [])
+        self.assertIsNotNone(transcode.video(src, self.base / "cache"))
+
+    def test_rotated_video_stays_upright(self):
+        src = self.make("r0.mkv", "-c:v", "mpeg4", "-an")
+        turned = self.base / "r.mkv"
+        subprocess.run(["ffmpeg", "-v", "error", "-display_rotation", "90", "-i", str(src), "-c", "copy", str(turned)],
+                       check=True)
+
+        def shape(p):
+            out = subprocess.run(["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries",
+                                  "stream=width,height", "-of", "csv=p=0", str(p)], capture_output=True, text=True)
+            return [int(n) for n in out.stdout.strip().strip(",").split(",")[:2]]
+        w, h = shape(turned)
+        self.assertNotEqual(w, h)
+        ow, oh = shape(transcode.video(turned, self.base / "cache"))
+        self.assertEqual(ow > oh, h > w)
+        self.assertFalse(any("scale_cuda" in " ".join(c) for c in transcode._commands(transcode._probe(turned))))
+        self.assertTrue(any("scale_cuda" in " ".join(c) for c in transcode._commands(transcode._probe(src))))
 
     def test_poster(self):
         src = self.make("d.avi", "-c:v", "mpeg4", "-an")

@@ -1,3 +1,5 @@
+import json
+import os
 import tempfile
 import unittest
 from pathlib import Path
@@ -197,6 +199,67 @@ class LibraryTest(unittest.TestCase):
         self.lib.decide("a.jpg", "keep")
         with self.assertRaises(SwipeError):
             self.lib.decide("a.jpg", "trash")
+
+    def test_sort_pages(self):
+        for i, rel in enumerate(["a.jpg", "2024/b.png", "2024/trip/c.mp4", "2024/trip/d.heic", "2025/e.mov"]):
+            (self.root / rel).write_bytes(b"x" * [5, 9, 5, 1, 7][i])
+            os.utime(self.root / rel, (1000.123456 + i, 1000.123456 + i))
+        self.lib.scan()
+        for sort in ("path", "-path", "size", "-size", "mtime", "-mtime"):
+            for fn in (self.lib.queue, self.lib.listing):
+                f = sort.lstrip("-")
+                everything = fn(limit=100, sort=sort)
+                self.assertEqual(everything, sorted(everything, key=lambda e: (e[f], e["path"]), reverse=sort[0] == "-"))
+                got, after, key = [], "", ""
+                while page := fn(after=after, limit=2, sort=sort, key=key):
+                    got += page
+                    after, key = page[-1]["path"], json.loads(json.dumps(str(page[-1][f])))
+                self.assertEqual(got, everything)
+        self.assertEqual([i["size"] for i in self.lib.queue("2024", sort="-size")], [9, 5, 1])
+        # 上一頁最後一個檔案被刪掉,下一頁照樣接得下去
+        first = self.lib.queue(limit=2, sort="-size")[-1]
+        self.lib.decide(first["path"], "trash")
+        self.assertEqual([i["size"] for i in self.lib.queue(after=first["path"], sort="-size", key=str(first["size"]))], [5, 5, 1])
+        with self.assertRaises(SwipeError):
+            self.lib.queue(sort="kind")
+
+    def test_trash_kept_file_and_undo_keeps_it_kept(self):
+        self.lib.decide("a.jpg", "keep")
+        self.lib.decide("2025/e.mov", "keep")
+        with self.assertRaises(SwipeError):
+            self.lib.decide("a.jpg", "trash")
+        self.assertFalse(self.lib.trash("a.jpg")["pending"])
+        self.assertFalse((self.root / "a.jpg").exists())
+        with self.assertRaises(SwipeError):
+            self.lib.trash("a.jpg")
+        r = self.lib.undo()
+        self.assertEqual((r["undone"], r["decision"], r["pending"]), ("trash", "keep", False))
+        self.assertTrue((self.root / "a.jpg").exists())
+        self.assertNotIn("a.jpg", self.paths())
+        # 保留的順序不變,下一個撤回的是後來保留的那個
+        self.assertEqual(self.lib.undo()["path"], "2025/e.mov")
+        self.assertEqual(self.lib.undo()["path"], "a.jpg")
+        self.assertTrue(self.lib.trash("a.jpg")["pending"])
+        self.lib.restore("a.jpg")
+        self.assertIn("a.jpg", self.paths())
+
+    def test_trash_moved_file(self):
+        self.lib.decide("a.jpg", "move", "2025")
+        self.lib.trash("2025/a.jpg")
+        self.lib.undo()
+        self.assertNotIn("2025/a.jpg", self.paths())  # 還是算處理過
+        self.lib.trash("2025/a.jpg")
+        self.lib.purge()
+        self.assertIsNone(self.lib.undo())  # 檔案已經永久刪除,搬移不能再撤回
+        self.assertNotIn("a.jpg", self.paths())
+
+    def test_old_database_is_upgraded(self):
+        self.lib.decide("a.jpg", "keep")
+        self.lib._db.execute("ALTER TABLE decisions DROP COLUMN kept_seq")
+        self.lib._db.close()
+        self.lib = Library(self.root, self.db)
+        self.lib.trash("a.jpg")
+        self.assertEqual(self.lib.undo()["decision"], "keep")
 
 
 if __name__ == "__main__":

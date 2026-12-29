@@ -7,6 +7,8 @@ import json
 import mimetypes
 import os
 import re
+import select
+import socket
 import sys
 import threading
 from http import HTTPStatus
@@ -18,8 +20,9 @@ from urllib.parse import parse_qs, urlparse
 from .auth import ADMIN, SESSION_SECONDS, Auth, AuthError
 from .core import Library, SwipeError, media_kind
 from . import transcode
-from .archive import Archives
-from .preview import preview
+from .archive import Archives, Passwords
+from .jobs import Cancelled, Full, Gone, Queue
+from .preview import preview, ready
 
 STATIC = Path(__file__).parent / "static"
 CHUNK = 1 << 20
@@ -35,9 +38,16 @@ class App:
     def __init__(self, lib: Library, data_dir: Path, auth: Auth):
         self.lib = lib
         self.cache_dir = data_dir / "cache"
-        self.archives = Archives(self.cache_dir)
+        self.passwords = Passwords(data_dir)
+        self.archives = Archives(self.cache_dir, self.passwords)
         self.auth = auth
         self.scanning = threading.Lock()
+        env = lambda name, default: int(os.environ.get(name, default))
+        self.queues = {
+            "video": Queue(env("SWIPE_TRANSCODE_JOBS", 3), env("SWIPE_TRANSCODE_QUEUE", 5), grace=10),
+            "preview": Queue(env("SWIPE_PREVIEW_JOBS", 4), env("SWIPE_PREVIEW_QUEUE", 100)),
+            "archive": Queue(env("SWIPE_PREVIEW_JOBS", 4), env("SWIPE_PREVIEW_QUEUE", 100)),
+        }
 
 
 def make_handler(app: App):
@@ -107,6 +117,18 @@ def make_handler(app: App):
                     except (BrokenPipeError, ConnectionResetError):
                         return
                     length -= len(buf)
+
+        def _alive(self) -> bool:
+            """瀏覽器還在等嗎。翻到別張時它會關掉連線。"""
+            try:
+                if not select.select([self.connection], [], [], 0)[0]:
+                    return True
+                return self.connection.recv(1, socket.MSG_PEEK) != b""
+            except (OSError, ValueError):
+                return False
+
+        def _queued(self, name: str, key, fn):
+            return app.queues[name].run(key, fn, self._alive)
 
         # ---------- 認證 ----------
 
@@ -200,40 +222,67 @@ def make_handler(app: App):
                     if not user["admin"]:
                         return self._error("只有管理員可以管理使用者", HTTPStatus.FORBIDDEN)
                     return self._json({"users": app.auth.users()})
+                if url.path == "/api/archive-passwords":
+                    if not user["admin"]:
+                        return self._error("只有管理員可以管理密碼清單", HTTPStatus.FORBIDDEN)
+                    return self._json({"passwords": app.passwords.items})
+                if url.path == "/api/jobs":
+                    jobs = {name: queue.status() for name, queue in app.queues.items()}
+                    if q.get("path"):
+                        jobs["ahead"] = app.queues["video"].ahead(str(app.lib.file_path(q["path"])))
+                    return self._json(jobs)
                 if url.path == "/api/folders":
                     return self._json({"folders": app.lib.folders(), "stats": app.lib.stats()})
                 if url.path == "/api/queue":
                     limit = max(1, min(int(q.get("limit", 30)), 200))
-                    return self._json({"items": app.lib.queue(q.get("folder", ""), q.get("after", ""), limit)})
+                    return self._json({"items": app.lib.queue(
+                        q.get("folder", ""), q.get("after", ""), limit, q.get("sort", "path"), q.get("key", ""))})
                 if url.path == "/api/list":
                     limit = max(1, min(int(q.get("limit", 100)), 500))
-                    return self._json({"items": app.lib.listing(q.get("folder", ""), q.get("after", ""), limit)})
+                    return self._json({"items": app.lib.listing(
+                        q.get("folder", ""), q.get("after", ""), limit, q.get("sort", "path"), q.get("key", ""))})
                 if url.path == "/api/trash":
                     return self._json({"items": app.lib.trash_items(), "stats": app.lib.stats()})
                 if url.path == "/api/archive":
                     return self._json(app.archives.items(app.lib.archive_path(q.get("path", ""))))
                 if url.path == "/api/archive/preview":
-                    src = app.archives.image(app.lib.archive_path(q.get("path", "")), int(q.get("i", -1)))
+                    arc, i = app.lib.archive_path(q.get("path", "")), int(q.get("i", -1))
                     size = max(64, min(int(q.get("size", 1600)), 4096))
-                    out = preview(src, app.cache_dir, size)
+                    src = app.archives.ready(arc, i)
+                    if src and ready(src, app.cache_dir, size):
+                        out = preview(src, app.cache_dir, size)
+                    else:
+                        def make(cancelled):
+                            image = app.archives.image(arc, i)
+                            return image, preview(image, app.cache_dir, size)
+                        src, out = self._queued("archive", (str(arc), i, size), make)
                     return self._send_file(out or src, "image/jpeg" if out else None, "private, max-age=86400")
                 if url.path in ("/api/file", "/api/preview", "/api/video"):
                     trash = q.get("trash") == "1"
                     src = app.lib.file_path(q.get("path", ""), trash=trash)
                     if url.path == "/api/video" and transcode.needs_transcode(src):
-                        out = transcode.video(src, app.cache_dir)
+                        out = transcode.cached(src, app.cache_dir) or self._queued(
+                            "video", str(src), lambda cancelled: transcode.video(src, app.cache_dir, cancelled))
                         if not out:
                             return self._error("這個影片轉不了檔", HTTPStatus.UNSUPPORTED_MEDIA_TYPE)
                         return self._send_file(out, "video/mp4", "private, max-age=86400")
                     if url.path == "/api/preview":
                         size = max(64, min(int(q.get("size", 1600)), 4096))
-                        out = preview(src, app.cache_dir, size)
+                        if ready(src, app.cache_dir, size):
+                            out = preview(src, app.cache_dir, size)
+                        else:
+                            out = self._queued("preview", (str(src), size),
+                                               lambda cancelled: preview(src, app.cache_dir, size, cancelled))
                         if out:
                             return self._send_file(out, "image/jpeg", "private, max-age=86400")
                         if media_kind(src.name) == "video":
                             return self._error("無法產生影片縮圖", HTTPStatus.UNSUPPORTED_MEDIA_TYPE)
                     return self._send_file(src)
                 return self._error("not found", HTTPStatus.NOT_FOUND)
+            except (Gone, Cancelled):
+                self.close_connection = True  # 沒有人在等,不用回應
+            except Full:
+                return self._error("排隊已滿，請稍後再試", HTTPStatus.SERVICE_UNAVAILABLE)
             except SwipeError as e:
                 return self._error(str(e), HTTPStatus.NOT_FOUND)
             except ValueError as e:
@@ -257,8 +306,15 @@ def make_handler(app: App):
                 return self._error(str(e), e.status)
             lib = app.lib
             try:
+                if url.path == "/api/archive-passwords":
+                    if not user["admin"]:
+                        return self._error("只有管理員可以管理密碼清單", HTTPStatus.FORBIDDEN)
+                    app.passwords.set(body.get("passwords"))
+                    return self._json({"count": len(app.passwords.items)})
                 if url.path == "/api/decide":
                     return self._json(lib.decide(body.get("path", ""), body.get("decision", ""), body.get("target")))
+                if url.path == "/api/trash-item":
+                    return self._json(lib.trash(body.get("path", "")))
                 if url.path == "/api/decide-all":
                     return self._json(lib.decide_all(body.get("folder", ""), body.get("decision", "")))
                 if url.path == "/api/undo":

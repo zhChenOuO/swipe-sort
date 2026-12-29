@@ -43,21 +43,31 @@ def _formats() -> list[str]:
     return [f for f in ("JPEG", "MPO", "PNG", "GIF", "WEBP", "BMP", "TIFF", "HEIF", "AVIF") if f in Image.OPEN]
 
 
-def preview(src: Path, cache_dir: Path, size: int) -> Path | None:
-    is_video = media_kind(src.name) == "video"
-    if not is_video and (Image is None or src.suffix.lower() in PASSTHROUGH):
+def _target(src: Path, cache_dir: Path, size: int) -> Path | None:
+    """預覽圖放的位置;不需要或不能做預覽時是 None。"""
+    if media_kind(src.name) != "video" and (Image is None or src.suffix.lower() in PASSTHROUGH):
         return None
     st = src.stat()
     key = hashlib.sha1(f"{src}|{st.st_size}|{st.st_mtime_ns}|{size}".encode()).hexdigest()
-    out = cache_dir / key[:2] / f"{key}.jpg"
-    if out.exists():
+    return cache_dir / key[:2] / f"{key}.jpg"
+
+
+def ready(src: Path, cache_dir: Path, size: int) -> bool:
+    """不用花時間:已經做好了,或不需要做。"""
+    out = _target(src, cache_dir, size)
+    return out is None or out.exists()
+
+
+def preview(src: Path, cache_dir: Path, size: int, cancelled=lambda: False) -> Path | None:
+    out = _target(src, cache_dir, size)
+    if out is None or out.exists():
         return out
-    with _lock_for(key):
+    with _lock_for(out.name):
         if out.exists():
             return out
         out.parent.mkdir(parents=True, exist_ok=True)
-        if is_video:
-            return out if transcode.poster(src, out, size) else None
+        if media_kind(src.name) == "video":
+            return out if transcode.poster(src, out, size, cancelled) else None
         try:
             with Image.open(src, formats=_formats()) as im:
                 im = ImageOps.exif_transpose(im)

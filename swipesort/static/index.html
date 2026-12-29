@@ -27,12 +27,21 @@
 <div id="backdrop"></div>
 <div id="content">
 <main id="sort-view">
-  <div id="view-bar" class="browse-only" role="group" aria-label="檢視方式">
+  <div id="view-bar" role="group" aria-label="檢視方式">
     <button class="chip" data-view="single">單張</button>
     <button class="chip" data-view="l">大圖示</button>
     <button class="chip" data-view="m">中圖示</button>
     <button class="chip" data-view="s">小圖示</button>
+    <select id="sort-by" class="chip" aria-label="排序">
+      <option value="path">名稱 ↑</option>
+      <option value="-path">名稱 ↓</option>
+      <option value="-size">最大的在前</option>
+      <option value="size">最小的在前</option>
+      <option value="-mtime">最新的在前</option>
+      <option value="mtime">最舊的在前</option>
+    </select>
     <button id="arc-close" class="chip" hidden>← 離開壓縮檔</button>
+    <span id="jobs" class="muted" title="正在載入和排隊的數量" hidden></span>
     <span id="view-count" class="muted"></span>
   </div>
   <div id="browse-grid"></div>
@@ -72,6 +81,8 @@
 </div>
 </div>
 
+<div id="item-menu" role="menu" aria-label="檔案操作" hidden></div>
+
 <dialog id="move-dialog">
   <div class="move-top">
     <strong>搬到哪個資料夾？</strong>
@@ -105,6 +116,12 @@
         <button class="chip">新增使用者</button>
       </form>
     </section>
+    <form id="arcpw-form" class="fields" hidden>
+      <div class="move-head">壓縮檔密碼清單</div>
+      <textarea name="passwords" rows="5" aria-label="壓縮檔密碼，一行一個" placeholder="一行一個密碼" autocomplete="off" autocapitalize="off" spellcheck="false"></textarea>
+      <div class="muted hint">打開有密碼的壓縮檔時，會從上到下自動嘗試。密碼以原文存在伺服器上。</div>
+      <button class="chip">儲存密碼清單</button>
+    </form>
     <p id="account-msg" role="status"></p>
   </div>
 </dialog>

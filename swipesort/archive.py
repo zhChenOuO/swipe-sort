@@ -6,12 +6,16 @@
 
 速度:ZIP 和非固實的檔案只取要看的那一張。固實壓縮檔不能跳著讀,只從頭解一次,
 邊解邊給,全部放進快取。
+
+密碼:照清單一個一個試,最近成功過的先試。密碼從 stdin 交給工具,不放在命令列上,
+其他使用者用 ps 才看不到。
 """
 
 from __future__ import annotations
 
 import functools
 import hashlib
+import json
 import os
 import re
 import shutil
@@ -23,6 +27,8 @@ import zlib
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 
+from . import sandbox
+from .auth import _write_json
 from .core import SwipeError, archive_kind, media_kind
 
 GB = 1 << 30
@@ -32,14 +38,20 @@ MAX_IMAGE = 256 << 20           # 單張圖片解開後的大小
 MAX_SOLID = int(float(os.environ.get("SWIPE_ARCHIVE_MAX_GB", 4)) * GB)      # 固實壓縮檔解開後的總大小
 MAX_CACHE = int(float(os.environ.get("SWIPE_ARCHIVE_CACHE_GB", 8)) * GB)
 LIST_SECONDS, EXTRACT_SECONDS = 60, 900
+TRY_SECONDS = 60                # 試完整份密碼清單的時間上限
+MAX_PASSWORDS, MAX_PASSWORD_LEN = 200, 127
 CHUNK = 1 << 20
 # 7-Zip 會看內容猜格式。限定 7z,改名成 .7z 的其他格式就不會交給別的解析器
-ONLY_7Z = ["-t7z"]
+TYPE_ARGS = {"7z": ["-t7z"], "zip": ["-tzip"]}
 
 _tools = threading.Semaphore(int(os.environ.get("SWIPE_ARCHIVE_JOBS", 2)))
 
 
 class ArchiveError(SwipeError):
+    pass
+
+
+class NeedPassword(ArchiveError):
     pass
 
 
@@ -59,46 +71,24 @@ class Listing:
     files: tuple[Item, ...]   # 所有檔案,照壓縮檔裡的順序
     images: tuple[Item, ...]  # 圖片,照檔名排序,網頁用這裡的位置當編號
     solid: bool
+    password: str | None = None
+    python_zip: bool = False  # 用 Python 內建的 zipfile 讀
+
+    def locked(self, f: Item) -> bool:
+        return f.encrypted and self.password is None
 
 
 # ---------- 執行外部工具 ----------
 
-SYSTEM_PATH = "/usr/bin:/bin:/usr/sbin"
-
-
-def _which(name: str) -> str | None:
-    return shutil.which(name, path=SYSTEM_PATH) or shutil.which(name)
-
-
-def _sandbox(parent: str) -> list[str]:
-    """看不到家目錄和網路,只能讀系統程式和壓縮檔所在的資料夾(分卷檔要讀旁邊的檔案)。"""
-    cmd = [_which("bwrap") or "bwrap", "--unshare-all", "--die-with-parent", "--new-session", "--clearenv",
-           "--setenv", "LC_ALL", "C.UTF-8", "--setenv", "PATH", SYSTEM_PATH, "--ro-bind", "/usr", "/usr"]
-    for d in ("/bin", "/lib", "/lib64"):
-        cmd += ["--ro-bind-try", d, d]
-    return cmd + ["--dev", "/dev", "--ro-bind", parent, "/archive", "--chdir", "/"]
-
-
-@functools.cache
-def sandboxed() -> bool:
-    if not _which("bwrap"):
-        return False
-    try:
-        return subprocess.run(_sandbox("/usr") + ["/usr/bin/true"], capture_output=True, timeout=10).returncode == 0
-    except (OSError, subprocess.TimeoutExpired):
-        return False  # 例如在沒有權限的容器裡
-
-
 def _command(tool: str, args: list[str], src: Path, names: list[str], seconds: int) -> list[str]:
-    exe = _which(tool)
+    exe = sandbox.which(tool)
     if not exe:
         raise ArchiveError(f"伺服器沒有安裝 {tool}，不能開啟這種壓縮檔")
-    cmd = []
-    if limit := _which("prlimit"):
-        cmd += [limit, f"--as={4 * GB}", f"--cpu={seconds}", "--fsize=0", "--core=0", "--"]
+    cmd = sandbox.limits(**{"as": 4 * GB, "cpu": seconds, "fsize": 0})
     target = str(src)
-    if sandboxed() and os.path.realpath(exe).startswith("/usr/"):
-        cmd += _sandbox(str(src.parent))
+    if sandbox.usable(exe):
+        # 整個資料夾都給它讀,因為分卷檔要讀旁邊的檔案
+        cmd += sandbox.wrap([("--ro-bind", str(src.parent), "/archive")])
         target = f"/archive/{src.name}"
     return cmd + [exe, *args, "--", target, *names]
 
@@ -106,18 +96,25 @@ def _command(tool: str, args: list[str], src: Path, names: list[str], seconds: i
 class _Tool:
     """執行工具並從 stdout 讀資料。逾時或提早離開都會停掉它。"""
 
-    def __init__(self, tool: str, args: list[str], src: Path, names: list[str], seconds: int):
+    def __init__(self, tool: str, args: list[str], src: Path, names: list[str], seconds: int,
+                 password: str | None = None, stderr: int = subprocess.DEVNULL):
         cmd = _command(tool, args, src, names, seconds)
         _tools.acquire()
         try:
-            self.proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                                         stderr=subprocess.DEVNULL, env={**os.environ, "LC_ALL": "C.UTF-8"})
+            self.proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=stderr,
+                                         env={**os.environ, "LC_ALL": "C.UTF-8"})
         except OSError as e:
             _tools.release()
             raise ArchiveError(f"無法執行 {tool}") from e
         self.timer = threading.Timer(seconds, self.proc.kill)
         self.timer.daemon = True
         self.timer.start()
+        try:
+            with self.proc.stdin as f:
+                if password is not None:
+                    f.write(password.encode() + b"\n")
+        except OSError:
+            pass  # 工具沒讀密碼就結束了
 
     def __enter__(self):
         return self.proc
@@ -132,6 +129,16 @@ class _Tool:
 
 def _tool_for(src: Path) -> str:
     return "unrar" if archive_kind(src.name) == "rar" else "7z"
+
+
+def _args(src: Path, action: str, password: str | None) -> list[str]:
+    """有密碼時讓工具從 stdin 讀;沒有時明確說沒有,工具才不會停下來等。"""
+    if _tool_for(src) == "unrar":
+        return {"list": ["lt", "-v", "-c-"], "read": ["p", "-inul"], "test": ["t", "-inul"]}[action] + [
+            "-p-" if password is None else "-p"]
+    quiet = ["-bso0", "-bsp0", "-spd", "-sccUTF-8"]
+    return {"list": ["l", "-slt", "-sccUTF-8"], "read": ["x", "-so", *quiet], "test": ["t", *quiet]}[action] + [
+        *TYPE_ARGS[archive_kind(src.name)], *(["-p"] if password is None else [])]
 
 
 # ---------- 列出內容 ----------
@@ -214,18 +221,98 @@ def _parse_rar(text: str) -> tuple[list[Item], bool]:
     return files, solid
 
 
-def _list_tool(src: Path) -> tuple[list[Item], bool]:
+def _list_tool(src: Path, password: str | None = None) -> tuple[list[Item], bool]:
     tool = _tool_for(src)
-    args = ["lt", "-v", "-p-", "-c-"] if tool == "unrar" else ["l", *ONLY_7Z, "-slt", "-sccUTF-8", "-p"]
-    with _Tool(tool, args, src, [], LIST_SECONDS) as p:
+    with _Tool(tool, _args(src, "list", password), src, [], LIST_SECONDS, password, subprocess.STDOUT) as p:
         raw = p.stdout.read(MAX_LISTING + 1)
         if len(raw) > MAX_LISTING:
             raise ArchiveError("壓縮檔裡的檔案太多")
         code = p.wait()
-    files, solid = (_parse_rar if tool == "unrar" else _parse_7z)(raw.decode("utf-8", "replace"))
+    text = raw.decode("utf-8", "replace")
+    files, solid = (_parse_rar if tool == "unrar" else _parse_7z)(text)
     if not files and code:
-        raise ArchiveError("這個壓縮檔打不開：需要密碼，或檔案壞了")
+        if "Incorrect password for" in text or "Cannot open encrypted archive" in text:
+            raise NeedPassword("這個壓縮檔需要密碼，密碼清單裡沒有符合的")
+        raise ArchiveError("這個壓縮檔打不開，檔案可能壞了")
     return files, solid
+
+
+# ---------- 密碼 ----------
+
+_recent: list[str] = []  # 最近成功的密碼,同一批壓縮檔常常用同一個
+
+
+def _order(passwords: tuple[str, ...]) -> list[str]:
+    first = [p for p in _recent if p in passwords]
+    return first + [p for p in passwords if p not in first]
+
+
+def _worked(password: str) -> None:
+    _recent[:] = [password, *(p for p in _recent if p != password)][:20]
+
+
+def _find_password(src: Path, files: list[Item], solid: bool, passwords: tuple[str, ...]) -> str | None:
+    """拿一個加密的檔案來試。固實的要從頭解,所以挑最前面的;其他的挑最小的。"""
+    locked = [f for f in files if f.encrypted and f.size > 0]
+    if not locked:
+        return None
+    probe = locked[0] if solid else min(locked, key=lambda f: f.size)
+    end = time.monotonic() + TRY_SECONDS
+    for pw in _order(passwords):
+        left = int(end - time.monotonic())
+        if left <= 0:
+            break
+        with _Tool(_tool_for(src), _args(src, "test", pw), src, [probe.name], left, pw) as p:
+            p.stdout.read(MAX_LISTING)
+            if p.wait() == 0:
+                _worked(pw)
+                return pw
+    return None
+
+
+def _open(src: Path, passwords: tuple[str, ...]) -> tuple[list[Item], bool, str | None, bool]:
+    if archive_kind(src.name) == "zip":
+        files, solid = _list_zip(src)
+        # 內建的 zipfile 解密很慢,也不支援 AES,有加密的改用 7z
+        if not passwords or not any(f.encrypted for f in files) or not sandbox.which("7z"):
+            return files, solid, None, True
+    try:
+        files, solid = _list_tool(src)
+    except NeedPassword:
+        end = time.monotonic() + TRY_SECONDS
+        for pw in _order(passwords):
+            if time.monotonic() > end:
+                break
+            try:
+                files, solid = _list_tool(src, pw)
+            except ArchiveError:
+                continue
+            _worked(pw)
+            return files, solid, pw, False
+        raise
+    return files, solid, _find_password(src, files, solid, passwords), False
+
+
+class Passwords:
+    """密碼清單。要拿來解壓,所以只能存原文;檔案權限是 600。"""
+
+    def __init__(self, data_dir: Path):
+        self.path = data_dir / "archive-passwords.json"
+        try:
+            self.items = tuple(json.loads(self.path.read_text("utf-8")))
+        except FileNotFoundError:
+            self.items = ()
+
+    def set(self, items) -> None:
+        if not isinstance(items, list) or not all(isinstance(p, str) for p in items):
+            raise ArchiveError("密碼清單的格式不對")
+        items = list(dict.fromkeys(p for p in items if p))
+        if len(items) > MAX_PASSWORDS:
+            raise ArchiveError(f"密碼最多 {MAX_PASSWORDS} 個")
+        if any(len(p) > MAX_PASSWORD_LEN or not p.isprintable() for p in items):
+            raise ArchiveError(f"每個密碼最多 {MAX_PASSWORD_LEN} 個字元，不能有控制字元")
+        _write_json(self.path, items)
+        self.items = tuple(items)
 
 
 def _natural(name: str):
@@ -233,20 +320,24 @@ def _natural(name: str):
 
 
 @functools.lru_cache(maxsize=64)
-def _listing(src: Path, size: int, mtime_ns: int) -> Listing:
-    files, solid = (_list_zip if archive_kind(src.name) == "zip" else _list_tool)(src)
+def _listing(src: Path, size: int, mtime_ns: int, passwords: tuple[str, ...]) -> Listing:
+    files, solid, password, python_zip = _open(src, passwords)
     if len(files) > MAX_ENTRIES:
         raise ArchiveError("壓縮檔裡的檔案太多")
     images = [f for f in files if media_kind(f.name) == "image"
               and not any(p.startswith((".", "__MACOSX")) for p in PurePosixPath(f.name).parts)]
     images.sort(key=lambda f: _natural(f.name))
     key = hashlib.sha1(f"{src}|{size}|{mtime_ns}".encode()).hexdigest()
-    return Listing(key, mtime_ns / 1e9, tuple(files), tuple(images), solid)
+    return Listing(key, mtime_ns / 1e9, tuple(files), tuple(images), solid, password, python_zip)
 
 
-def listing(src: Path) -> Listing:
+_listing_locks = [threading.Lock() for _ in range(16)]
+
+
+def listing(src: Path, passwords: tuple[str, ...] = ()) -> Listing:
     st = src.stat()
-    return _listing(src, st.st_size, st.st_mtime_ns)
+    with _listing_locks[hash(src) % 16]:  # 很多縮圖同時要的時候,只列一次、只試一次密碼
+        return _listing(src, st.st_size, st.st_mtime_ns, passwords)
 
 
 # ---------- 取出圖片 ----------
@@ -291,14 +382,14 @@ def _extract_zip(src: Path, it: Item, out: Path, mtime: float) -> bool:
         return False
 
 
-def _stream(src: Path, files: list[Item], names: list[str], paths: dict[int, Path], mtime: float, ready=None) -> None:
+def _stream(src: Path, files: list[Item], names: list[str], paths: dict[int, Path], mtime: float,
+            password: str | None = None, ready=None) -> None:
     """工具把檔案內容依序接在一起輸出,照列出的大小切開。"""
     tool = _tool_for(src)
-    args = ["p", "-inul", "-p-"] if tool == "unrar" else ["x", *ONLY_7Z, "-so", "-bso0", "-bsp0", "-spd", "-sccUTF-8", "-p"]
     left = len(paths)
-    with _Tool(tool, args, src, names, EXTRACT_SECONDS) as p:
+    with _Tool(tool, _args(src, "read", password), src, names, EXTRACT_SECONDS, password) as p:
         for f in files:
-            if f.encrypted:
+            if f.encrypted and password is None:
                 continue
             if out := paths.get(f.ref):
                 _save(p.stdout.read, f.size, f.crc, out, mtime)
@@ -312,8 +403,9 @@ def _stream(src: Path, files: list[Item], names: list[str], paths: dict[int, Pat
 
 
 class Archives:
-    def __init__(self, cache_dir: Path):
+    def __init__(self, cache_dir: Path, passwords: Passwords | None = None):
         self.dir = cache_dir / "archive"
+        self.passwords = passwords
         self._cond = threading.Condition()
         self._busy: set[tuple[str, int]] = set()        # 正在單張取出
         self._failed: set[tuple[str, int]] = set()      # 解不開的,不要每次都整個重解
@@ -322,20 +414,31 @@ class Archives:
     def _path(self, ls: Listing, it: Item) -> Path:
         return self.dir / ls.key / f"{it.ref}{PurePosixPath(it.name).suffix.lower()}"
 
+    def _open(self, src: Path) -> Listing:
+        return listing(src, self.passwords.items if self.passwords else ())
+
     def items(self, src: Path) -> dict:
-        ls = listing(src)
+        ls = self._open(src)
         return {
-            "items": [{"index": i, "name": f.name, "size": f.size, "encrypted": f.encrypted}
+            "items": [{"index": i, "name": f.name, "size": f.size, "encrypted": ls.locked(f)}
                       for i, f in enumerate(ls.images)],
             "mtime": ls.mtime, "files": len(ls.files),
         }
 
+    def ready(self, src: Path, index: int) -> Path | None:
+        """已經取出來的圖片,還沒有就是 None。"""
+        ls = self._open(src)
+        if 0 <= index < len(ls.images) and not ls.locked(ls.images[index]):
+            out = self._path(ls, ls.images[index])
+            return out if out.exists() else None
+        return None
+
     def image(self, src: Path, index: int) -> Path:
-        ls = listing(src)
+        ls = self._open(src)
         if not 0 <= index < len(ls.images):
             raise ArchiveError("壓縮檔裡沒有這張圖片")
         it = ls.images[index]
-        if it.encrypted:
+        if ls.locked(it):
             raise ArchiveError("這張圖片需要密碼")
         if it.size > MAX_IMAGE:
             raise ArchiveError("這張圖片太大")
@@ -357,13 +460,13 @@ class Archives:
                 return
             self._busy.add(job)
         try:
-            if archive_kind(src.name) == "zip":
+            if ls.python_zip:
                 _extract_zip(src, it, out, ls.mtime)
                 return
             # unrar 對沒有資料夾的檔名會連子資料夾裡的同名檔案一起給,所以照順序一起算
             same = [f for f in ls.files if f.name == it.name
                     or ("/" not in it.name and PurePosixPath(f.name).name == it.name and _tool_for(src) == "unrar")]
-            _stream(src, same, [it.name], {it.ref: out}, ls.mtime)
+            _stream(src, same, [it.name], {it.ref: out}, ls.mtime, ls.password)
         finally:
             with self._cond:
                 self._busy.discard(job)
@@ -372,7 +475,7 @@ class Archives:
     def _from_solid(self, src: Path, ls: Listing, it: Item, out: Path) -> None:
         with self._cond:
             if ls.key not in self._solid and not out.exists():
-                wanted = {f.ref: self._path(ls, f) for f in ls.images if not f.encrypted and f.size <= MAX_IMAGE}
+                wanted = {f.ref: self._path(ls, f) for f in ls.images if not ls.locked(f) and f.size <= MAX_IMAGE}
                 last = max(wanted)
                 if sum(f.size for f in ls.files[: last + 1]) > MAX_SOLID:
                     raise ArchiveError("這個固實壓縮檔解開後太大，不能線上查看")
@@ -386,7 +489,7 @@ class Archives:
                 self._solid[ls.key].add(ref)
                 self._cond.notify_all()
         try:
-            _stream(src, list(ls.files), [], wanted, ls.mtime, ready)
+            _stream(src, list(ls.files), [], wanted, ls.mtime, ls.password, ready)
         except (OSError, ArchiveError):
             pass
         finally:
@@ -400,7 +503,9 @@ class Archives:
         d = self.dir / ls.key
         if d.is_dir():
             return
-        d.mkdir(parents=True, exist_ok=True)
+        self.dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+        self.dir.chmod(0o700)  # 加密壓縮檔解開後的圖片也在這裡
+        d.mkdir(exist_ok=True)
         with self._cond:
             busy = {ls.key, *self._solid, *(k for k, _ in self._busy)}
         total, old = 0, []
