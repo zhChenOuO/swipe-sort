@@ -2,6 +2,7 @@ import random
 import subprocess
 import tempfile
 import threading
+import time
 import unittest
 import zipfile
 from pathlib import Path
@@ -10,6 +11,7 @@ from unittest import mock
 from swipesort import archive, sandbox
 from swipesort.archive import ArchiveError, Archives, Passwords, _parse_rar, listing
 from swipesort.core import Library, SwipeError, archive_kind
+from swipesort.jobs import Cancelled
 
 SEVEN = sandbox.which("7z")
 DATA = {f"p{n}.jpg": random.Random(n).randbytes(3000 + n) for n in (1, 2, 10)}
@@ -100,6 +102,68 @@ class ArchiveTest(unittest.TestCase):
             self.assertEqual(s.call_count, 1)
         self.assertEqual(got[2], DATA["p10.jpg"])
         self.assertEqual(len(got), 4)
+
+    def test_video_in_zip(self):
+        clip = random.Random(5).randbytes(3 << 20)
+        p = self.zip({**DATA, "p3.mp4": clip, "q.AVI": b"avi"})
+        self.assertEqual([(i["name"], i["kind"]) for i in self.arc.items(p)["items"]],
+                         [("p1.jpg", "image"), ("p2.jpg", "image"), ("p3.mp4", "video"), ("p10.jpg", "image"),
+                          ("q.AVI", "video"), ("sub/p1.jpg", "image")])
+        self.assertIsNone(self.arc.ready(p, 2, "video"))
+        with self.assertRaises(Cancelled):
+            self.arc.video(p, 2, lambda: True)
+        self.assertEqual([f for f in self.arc.dir.rglob("*") if f.is_file()], [])
+        self.assertEqual(self.arc.video(p, 2).read_bytes(), clip)
+        self.assertEqual(self.arc.ready(p, 2, "video"), self.arc.video(p, 2))
+        self.assertIsNone(self.arc.ready(p, 2))
+        self.assertEqual(self.arc.video(p, 4).suffix, ".avi")
+        for get, i in ((self.arc.image, 2), (self.arc.video, 0)):
+            with self.assertRaises(ArchiveError):
+                get(p, i)
+        with mock.patch.object(archive, "MAX_CACHE", 1000), self.assertRaises(ArchiveError):
+            Archives(self.base / "other").video(p, 2)
+
+    def test_cache_limit_inside_one_archive(self):
+        p = self.zip({f"{n}.mp4": bytes([n]) * 1000 for n in range(4)})
+        with mock.patch.multiple(archive, MAX_CACHE=2500, CLEAN_AT=1):
+            a, b = self.arc.video(p, 0), self.arc.video(p, 1)
+            self.arc.video(p, 2)
+            self.assertTrue(a.exists())  # 剛看過的不清
+            time.sleep(0.02)
+            self.arc.ready(p, 0, "video")
+            now = time.time()
+            with mock.patch.object(archive.time, "time", lambda: now + 60.01):
+                self.arc.video(p, 3)
+        self.assertEqual([a.exists(), b.exists()], [True, False])
+
+    @unittest.skipUnless(SEVEN, "需要 7z")
+    def test_video_in_solid_7z(self):
+        clips = {f"v{n}.mp4": random.Random(n).randbytes(50_000) for n in range(3)}
+        with mock.patch.dict(DATA, clips):
+            p = self.seven("-ms=on")
+        self.assertTrue(listing(p).solid)
+        idx = {i["name"]: i["index"] for i in self.arc.items(p)["items"]}
+        with mock.patch.object(archive, "_stream", wraps=archive._stream) as s:
+            self.arc.image(p, idx["p1.jpg"])
+            for _ in range(200):
+                if not self.arc._solid:
+                    break
+                time.sleep(0.02)
+            self.assertEqual(list(self.arc.dir.rglob("*.mp4")), [])  # 看圖片時不存影片
+            for n, b in clips.items():
+                self.assertEqual(self.arc.video(p, idx[n]).read_bytes(), b)
+            self.assertEqual(s.call_count, 2)  # 三支影片只再從頭解一次
+        # 全部太大時只解要看的那一支;連那一支都太大就說明原因
+        ls = listing(p)
+        first = min((f for f in ls.files if f.name in clips), key=lambda f: f.ref)
+        upto = sum(f.size for f in ls.files[: first.ref + 1])
+        with mock.patch.object(archive, "MAX_SOLID", upto):
+            arc = Archives(self.base / "other")
+            self.assertEqual(arc.video(p, idx[first.name]).read_bytes(), clips[first.name])
+            self.assertEqual(len(list(arc.dir.rglob("*.mp4"))), 1)
+        with mock.patch.object(archive, "MAX_SOLID", 10), self.assertRaises(ArchiveError) as e:
+            Archives(self.base / "third").video(p, idx[first.name])
+        self.assertIn("太大", str(e.exception))
 
     @unittest.skipUnless(SEVEN, "需要 7z")
     def test_other_formats_named_7z_are_rejected(self):

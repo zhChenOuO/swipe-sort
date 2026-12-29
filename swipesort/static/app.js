@@ -62,12 +62,14 @@ async function api(path, body) {
 }
 
 const q = (p, extra = "") => `path=${encodeURIComponent(p)}${extra}`;
-const videoUrl = (p) => `/api/video?${q(p)}`;
+// 網址裡的 2:影片加進來之後編號變了,瀏覽器不能再用舊的快取
+const arcQuery = (it, more = "") => q(it.arc, `&i=${it.index}${more}&v=2-${it.mtime}`);
+const videoUrl = (it) => (it.arc ? `/api/archive/video?${arcQuery(it)}` : `/api/video?${q(it.path)}`);
 const NATIVE_VIDEO = /\.(mp4|m4v|mov|webm)$/i;
 const previewUrl = (p, size, trash) => `/api/preview?${q(p, `&size=${size}${trash ? "&trash=1" : ""}`)}`;
 // 圖片可能是資料夾裡的檔案,也可能在壓縮檔裡
 const itemUrl = (it, size) => it.arc
-  ? `/api/archive/preview?${q(it.arc, `&i=${it.index}&size=${size}&v=${it.mtime}`)}`
+  ? `/api/archive/preview?${arcQuery(it, `&size=${size}`)}`
   : previewUrl(it.path, size);
 const baseName = (p) => p.slice(p.lastIndexOf("/") + 1);
 // 外層 rtl 讓過長的路徑從左邊省略,內層 ltr 保持字的順序
@@ -474,7 +476,7 @@ const pendingImages = () => thumbs.waiting.size + thumbs.over.size + thumbs.busy
   + [...preloaded.values(), ...stage.querySelectorAll(".card:not(.gone) img")].filter((i) => !i.complete).length;
 const waitingVideo = () => {
   const v = topCard()?.querySelector("video");
-  return v?.hasAttribute("src") && v.readyState < 2 && !NATIVE_VIDEO.test(topCard().dataset.path) ? v : null;
+  return v?.hasAttribute("src") && v.readyState < 2 && (v.item.arc || !NATIVE_VIDEO.test(v.item.path)) ? v : null;
 };
 function showJobsSoon() { jobsTimer ??= setTimeout(showJobs, 1000); }
 async function showJobs() {
@@ -484,10 +486,10 @@ async function showJobs() {
   if (video) {
     const path = topCard().dataset.path;
     try {
-      const { video: s, ahead } = await api(`/api/jobs?${q(path)}`);
+      const { video: s, ahead } = await api(`/api/jobs?${video.item.arc ? arcQuery(video.item) : q(path)}`);
       parts.push(`轉檔 ${s.running}${s.waiting ? `，排隊 ${s.waiting}/${s.limit}` : ""}`);
       const k = topCard()?.dataset.path === path && video.readyState < 2 && topCard().querySelector(".kind");
-      if (k) k.textContent = ahead ? `影片 · 排隊中，前面還有 ${ahead} 個` : "影片 · 轉檔中…";
+      if (k) k.textContent = ahead ? `影片 · 排隊中，前面還有 ${ahead} 個` : workingText(video.item);
     } catch { /* 只是顯示用的,下次再試 */ }
   }
   $("jobs").hidden = !parts.length;
@@ -498,6 +500,11 @@ async function showJobs() {
 // ---------- 卡片 ----------
 
 let rendered = null;
+
+const workingText = (it) => {
+  const steps = [it.arc && "解壓縮", !NATIVE_VIDEO.test(it.path) && "轉檔"].filter(Boolean).join("和");
+  return `影片 · ${steps || "載入"}中…`;
+};
 
 function makeCard(item) {
   const card = document.createElement("div");
@@ -512,8 +519,9 @@ function makeCard(item) {
   };
   if (item.kind === "video") {
     const v = document.createElement("video");
-    v.dataset.src = videoUrl(item.path); // 輪到這張才載入
-    v.poster = previewUrl(item.path, PREVIEW);
+    v.dataset.src = videoUrl(item); // 輪到這張才載入
+    v.item = item;
+    if (!item.arc) v.poster = previewUrl(item.path, PREVIEW); // 壓縮檔裡的要先整支解開才有畫面
     v.playsInline = true;
     v.loop = true;
     v.muted = state.muted;
@@ -521,9 +529,17 @@ function makeCard(item) {
     const k = document.createElement("span");
     k.className = "kind";
     const converting = !NATIVE_VIDEO.test(item.path);
-    k.textContent = converting ? "影片 · 轉檔中…" : "影片 · 載入中…";
+    k.textContent = workingText(item);
     v.onloadeddata = () => { k.textContent = converting ? "影片（預覽版）" : "影片"; };
-    v.failed = () => { k.remove(); fail("這個影片沒辦法播放，或排隊已滿"); };
+    v.failed = async () => {
+      k.remove();
+      fail("這個影片沒辦法播放，或排隊已滿");
+      if (!item.arc) return;
+      // 影片標籤拿不到伺服器說的原因(太大、解不開…),再問一次
+      const r = await fetch(videoUrl(item), { headers: { Range: "bytes=0-0" } }).catch(() => null);
+      const { error } = r && !r.ok ? await r.json().catch(() => ({})) : {};
+      if (error) card.querySelector(".err").textContent = `${error}\n${baseName(item.path)}`;
+    };
     card.append(v, k);
   } else if (item.kind === "archive") {
     const d = document.createElement("div");
@@ -638,6 +654,7 @@ function thumb(cls, src, fallback) {
 
 const itemThumb = (it, cls) => {
   const t = it.kind === "archive" ? thumb(cls, null, "📦")
+    : it.arc && it.kind === "video" ? thumb(cls, null, "🎬")
     : thumb(cls, itemUrl(it, 200), it.kind === "video" ? "🎬" : "🖼");
   t.setAttribute("aria-label", baseName(it.path));
   if (cls === "cur") t.setAttribute("aria-current", "true");
@@ -866,12 +883,14 @@ async function openArchive(path) {
     const { items, mtime, files } = await api(`/api/archive?${q(path)}`);
     if (parent !== state.browse || !browsing()) return; // 等待時已經換到別的地方
     const usable = items.filter((i) => !i.encrypted);
-    if (!usable.length) return toast(items.length ? "這個壓縮檔需要密碼，密碼清單裡沒有符合的" : `壓縮檔裡沒有圖片（共 ${files} 個檔案）`);
+    if (!usable.length) return toast(items.length ? "這個壓縮檔需要密碼，密碼清單裡沒有符合的" : `壓縮檔裡沒有圖片或影片（共 ${files} 個檔案）`);
     const locked = items.length - usable.length;
-    toast(locked ? `${locked} 張圖片需要密碼，沒有列出` : `${usable.length} 張圖片`);
+    const videos = usable.filter((i) => i.kind === "video").length;
+    const what = [usable.length - videos && `${usable.length - videos} 張圖片`, videos && `${videos} 支影片`].filter(Boolean).join("、");
+    toast(what + (locked ? `，另外 ${locked} 個需要密碼，沒有列出` : ""));
     state.browse = {
       parent, arc: path, view: state.view, index: 0, after: "", exhausted: true, loading: null,
-      items: usable.map((i) => ({ arc: path, index: i.index, path: `${path}/${i.name}`, kind: "image", size: i.size, mtime })),
+      items: usable.map((i) => ({ arc: path, index: i.index, path: `${path}/${i.name}`, kind: i.kind, size: i.size, mtime })),
     };
     state.browse.items.sort(compare);
     setView(state.view === "single" ? state.lastGrid : state.view);
@@ -922,6 +941,8 @@ function makeIcon(it) {
   img.onerror = () => { thumbs.done(img); img.replaceWith(it.kind === "video" ? "🎬" : "🖼"); };
   if (it.kind === "archive") {
     pic.append("📦");
+  } else if (it.arc && it.kind === "video") {
+    pic.append("🎬");
   } else {
     img.dataset.src = itemUrl(it, state.view === "s" ? 200 : 400);
     pic.append(img);

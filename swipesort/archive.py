@@ -1,11 +1,11 @@
-"""讀取壓縮檔裡的圖片,只能看,不改原檔。
+"""讀取壓縮檔裡的圖片和影片,只能看,不改原檔。
 
 安全:不讓解壓工具寫檔。內容一律從 stdout 讀出來,存成我們自己取的檔名(編號),
 所以壓縮檔裡的 ../ 路徑和符號連結都沒有作用。外部工具在 bwrap 沙箱裡執行(有的話),
 並限制記憶體、CPU 時間和輸出大小。
 
 速度:ZIP 和非固實的檔案只取要看的那一張。固實壓縮檔不能跳著讀,只從頭解一次,
-邊解邊給,全部放進快取。
+邊解邊給,放進快取。影片很大,有人要看才解。
 
 密碼:照清單一個一個試,最近成功過的先試。密碼從 stdin 交給工具,不放在命令列上,
 其他使用者用 ps 才看不到。
@@ -30,21 +30,27 @@ from pathlib import Path, PurePosixPath
 from . import sandbox
 from .auth import _write_json
 from .core import SwipeError, archive_kind, media_kind
+from .jobs import Cancelled
 
 GB = 1 << 30
 MAX_ENTRIES = 50_000
 MAX_LISTING = 64 << 20          # 工具列出的文字
 MAX_IMAGE = 256 << 20           # 單張圖片解開後的大小
-MAX_SOLID = int(float(os.environ.get("SWIPE_ARCHIVE_MAX_GB", 4)) * GB)      # 固實壓縮檔解開後的總大小
+MAX_SOLID = int(float(os.environ.get("SWIPE_ARCHIVE_MAX_GB", 8)) * GB)      # 固實壓縮檔要從頭解開多少
 MAX_CACHE = int(float(os.environ.get("SWIPE_ARCHIVE_CACHE_GB", 8)) * GB)
 LIST_SECONDS, EXTRACT_SECONDS = 60, 900
 TRY_SECONDS = 60                # 試完整份密碼清單的時間上限
 MAX_PASSWORDS, MAX_PASSWORD_LEN = 200, 127
 CHUNK = 1 << 20
+CLEAN_AT = 32 << 20             # 要取出這麼大的檔案時,一定先檢查快取上限
 # 7-Zip 會看內容猜格式。限定 7z,改名成 .7z 的其他格式就不會交給別的解析器
 TYPE_ARGS = {"7z": ["-t7z"], "zip": ["-tzip"]}
 
 _tools = threading.Semaphore(int(os.environ.get("SWIPE_ARCHIVE_JOBS", 2)))
+
+
+def _never() -> bool:
+    return False
 
 
 class ArchiveError(SwipeError):
@@ -69,7 +75,7 @@ class Listing:
     key: str
     mtime: float
     files: tuple[Item, ...]   # 所有檔案,照壓縮檔裡的順序
-    images: tuple[Item, ...]  # 圖片,照檔名排序,網頁用這裡的位置當編號
+    media: tuple[Item, ...]   # 圖片和影片,照檔名排序,網頁用這裡的位置當編號
     solid: bool
     password: str | None = None
     python_zip: bool = False  # 用 Python 內建的 zipfile 讀
@@ -324,11 +330,11 @@ def _listing(src: Path, size: int, mtime_ns: int, passwords: tuple[str, ...]) ->
     files, solid, password, python_zip = _open(src, passwords)
     if len(files) > MAX_ENTRIES:
         raise ArchiveError("壓縮檔裡的檔案太多")
-    images = [f for f in files if media_kind(f.name) == "image"
-              and not any(p.startswith((".", "__MACOSX")) for p in PurePosixPath(f.name).parts)]
-    images.sort(key=lambda f: _natural(f.name))
+    media = [f for f in files if media_kind(f.name)
+             and not any(p.startswith((".", "__MACOSX")) for p in PurePosixPath(f.name).parts)]
+    media.sort(key=lambda f: _natural(f.name))
     key = hashlib.sha1(f"{src}|{size}|{mtime_ns}".encode()).hexdigest()
-    return Listing(key, mtime_ns / 1e9, tuple(files), tuple(images), solid, password, python_zip)
+    return Listing(key, mtime_ns / 1e9, tuple(files), tuple(media), solid, password, python_zip)
 
 
 _listing_locks = [threading.Lock() for _ in range(16)]
@@ -340,15 +346,17 @@ def listing(src: Path, passwords: tuple[str, ...] = ()) -> Listing:
         return _listing(src, st.st_size, st.st_mtime_ns, passwords)
 
 
-# ---------- 取出圖片 ----------
+# ---------- 取出檔案 ----------
 
-def _save(read, size: int, crc: int | None, out: Path, mtime: float) -> bool:
+def _save(read, size: int, crc: int | None, out: Path, mtime: float, cancelled=_never) -> bool:
     """從 read 讀剛好 size 個位元組存檔,大小或 CRC 不對就不留。"""
     tmp = out.with_name(f"{out.name}.{threading.get_ident()}.tmp")
     left, actual = size, 0
     try:
         with tmp.open("wb") as f:
             while left > 0:
+                if cancelled():
+                    raise Cancelled
                 buf = read(min(CHUNK, left))
                 if not buf:
                     return False
@@ -373,17 +381,17 @@ def _discard(read, size: int) -> bool:
     return True
 
 
-def _extract_zip(src: Path, it: Item, out: Path, mtime: float) -> bool:
+def _extract_zip(src: Path, it: Item, out: Path, mtime: float, cancelled=_never) -> bool:
     try:
         with zipfile.ZipFile(src) as z, z.open(z.infolist()[it.ref]) as f:
-            return _save(f.read, it.size, it.crc, out, mtime)
+            return _save(f.read, it.size, it.crc, out, mtime, cancelled)
     except (zipfile.BadZipFile, zlib.error, OSError, EOFError, ValueError,
             RuntimeError, NotImplementedError, IndexError):
         return False
 
 
 def _stream(src: Path, files: list[Item], names: list[str], paths: dict[int, Path], mtime: float,
-            password: str | None = None, ready=None) -> None:
+            password: str | None = None, ready=None, cancelled=_never) -> None:
     """工具把檔案內容依序接在一起輸出,照列出的大小切開。"""
     tool = _tool_for(src)
     left = len(paths)
@@ -392,7 +400,7 @@ def _stream(src: Path, files: list[Item], names: list[str], paths: dict[int, Pat
             if f.encrypted and password is None:
                 continue
             if out := paths.get(f.ref):
-                _save(p.stdout.read, f.size, f.crc, out, mtime)
+                _save(p.stdout.read, f.size, f.crc, out, mtime, cancelled)
                 left -= 1
                 if ready:
                     ready(f.ref)
@@ -402,14 +410,21 @@ def _stream(src: Path, files: list[Item], names: list[str], paths: dict[int, Pat
                 return
 
 
+class _Pass:
+    """把固實壓縮檔從頭解一次。"""
+
+    def __init__(self, wanted: dict[int, Path]):
+        self.wanted, self.done = wanted, set()
+
+
 class Archives:
     def __init__(self, cache_dir: Path, passwords: Passwords | None = None):
         self.dir = cache_dir / "archive"
         self.passwords = passwords
         self._cond = threading.Condition()
-        self._busy: set[tuple[str, int]] = set()        # 正在單張取出
+        self._busy: set[tuple[str, int]] = set()        # 正在單獨取出
         self._failed: set[tuple[str, int]] = set()      # 解不開的,不要每次都整個重解
-        self._solid: dict[str, set[int]] = {}           # 正在整個解開 → 已經處理過的編號
+        self._solid: dict[str, _Pass] = {}              # 正在從頭解開的
 
     def _path(self, ls: Listing, it: Item) -> Path:
         return self.dir / ls.key / f"{it.ref}{PurePosixPath(it.name).suffix.lower()}"
@@ -420,38 +435,54 @@ class Archives:
     def items(self, src: Path) -> dict:
         ls = self._open(src)
         return {
-            "items": [{"index": i, "name": f.name, "size": f.size, "encrypted": ls.locked(f)}
-                      for i, f in enumerate(ls.images)],
+            "items": [{"index": i, "name": f.name, "kind": media_kind(f.name), "size": f.size, "encrypted": ls.locked(f)}
+                      for i, f in enumerate(ls.media)],
             "mtime": ls.mtime, "files": len(ls.files),
         }
 
-    def ready(self, src: Path, index: int) -> Path | None:
-        """已經取出來的圖片,還沒有就是 None。"""
+    def ready(self, src: Path, index: int, kind: str = "image") -> Path | None:
+        """已經取出來的檔案,還沒有就是 None。"""
         ls = self._open(src)
-        if 0 <= index < len(ls.images) and not ls.locked(ls.images[index]):
-            out = self._path(ls, ls.images[index])
-            return out if out.exists() else None
+        if 0 <= index < len(ls.media):
+            it = ls.media[index]
+            out = self._path(ls, it)
+            if media_kind(it.name) == kind and not ls.locked(it) and self._used(out, ls.mtime):
+                return out
         return None
 
-    def image(self, src: Path, index: int) -> Path:
+    @staticmethod
+    def _used(out: Path, mtime: float) -> bool:
+        """檔案還在的話,更新 ctime。清快取時用它判斷多久沒看;mtime 不變,預覽圖的快取才仍然有效。"""
+        try:
+            os.utime(out, (mtime, mtime))
+            return True
+        except FileNotFoundError:
+            return False
+
+    def image(self, src: Path, index: int, cancelled=_never) -> Path:
+        return self._get(src, index, "image", cancelled)
+
+    def video(self, src: Path, index: int, cancelled=_never) -> Path:
+        return self._get(src, index, "video", cancelled)
+
+    def _get(self, src: Path, index: int, kind: str, cancelled) -> Path:
+        what = "這張圖片" if kind == "image" else "這個影片"
         ls = self._open(src)
-        if not 0 <= index < len(ls.images):
-            raise ArchiveError("壓縮檔裡沒有這張圖片")
-        it = ls.images[index]
+        if not 0 <= index < len(ls.media) or media_kind(ls.media[index].name) != kind:
+            raise ArchiveError(f"壓縮檔裡沒有{what}")
+        it = ls.media[index]
         if ls.locked(it):
-            raise ArchiveError("這張圖片需要密碼")
-        if it.size > MAX_IMAGE:
-            raise ArchiveError("這張圖片太大")
+            raise ArchiveError(f"{what}需要密碼")
+        if it.size > (MAX_IMAGE if kind == "image" else MAX_CACHE):
+            raise ArchiveError(f"{what}太大（{it.size / GB:.1f} GB），不能線上查看")
         out = self._path(ls, it)
         if not out.exists() and (ls.key, it.ref) not in self._failed:
-            self._prepare(ls)
-            (self._from_solid if ls.solid else self._single)(src, ls, it, out)
-        if not out.exists():
-            raise ArchiveError("這張圖片解不開")
-        os.utime(out.parent)  # 記下最近用過,清快取時先清別的
+            (self._from_solid if ls.solid else self._single)(src, ls, it, out, cancelled)
+        if not self._used(out, ls.mtime):
+            raise ArchiveError(f"{what}解不開")
         return out
 
-    def _single(self, src: Path, ls: Listing, it: Item, out: Path) -> None:
+    def _single(self, src: Path, ls: Listing, it: Item, out: Path, cancelled) -> None:
         job = (ls.key, it.ref)
         with self._cond:
             while job in self._busy:
@@ -460,65 +491,100 @@ class Archives:
                 return
             self._busy.add(job)
         try:
+            self._prepare(ls, it.size)
             if ls.python_zip:
-                _extract_zip(src, it, out, ls.mtime)
+                _extract_zip(src, it, out, ls.mtime, cancelled)
                 return
             # unrar 對沒有資料夾的檔名會連子資料夾裡的同名檔案一起給,所以照順序一起算
             same = [f for f in ls.files if f.name == it.name
                     or ("/" not in it.name and PurePosixPath(f.name).name == it.name and _tool_for(src) == "unrar")]
-            _stream(src, same, [it.name], {it.ref: out}, ls.mtime, ls.password)
+            _stream(src, same, [it.name], {it.ref: out}, ls.mtime, ls.password, cancelled=cancelled)
         finally:
             with self._cond:
                 self._busy.discard(job)
                 self._cond.notify_all()
 
-    def _from_solid(self, src: Path, ls: Listing, it: Item, out: Path) -> None:
-        with self._cond:
-            if ls.key not in self._solid and not out.exists():
-                wanted = {f.ref: self._path(ls, f) for f in ls.images if not ls.locked(f) and f.size <= MAX_IMAGE}
-                last = max(wanted)
-                if sum(f.size for f in ls.files[: last + 1]) > MAX_SOLID:
-                    raise ArchiveError("這個固實壓縮檔解開後太大，不能線上查看")
-                self._solid[ls.key] = set()
-                threading.Thread(target=self._run_solid, args=(src, ls, wanted), daemon=True).start()
-            self._cond.wait_for(lambda: ls.key not in self._solid or it.ref in self._solid[ls.key], EXTRACT_SECONDS)
+    def _wanted(self, ls: Listing, it: Item) -> dict[int, Path]:
+        """從頭解一次時要存哪些。看圖片時只存圖片;看影片時全部存,下一支就不用再從頭解。
+        全部太大時,只解到要看的那一個。"""
+        video = media_kind(it.name) == "video"
+        files = [f for f in ls.media if not ls.locked(f)
+                 and (video and f.size <= MAX_CACHE or media_kind(f.name) == "image" and f.size <= MAX_IMAGE)]
 
-    def _run_solid(self, src: Path, ls: Listing, wanted: dict[int, Path]) -> None:
+        def fits(files: list[Item]) -> bool:
+            last = max(f.ref for f in files)
+            return sum(f.size for f in ls.files[: last + 1]) <= MAX_SOLID and sum(f.size for f in files) <= MAX_CACHE
+        if not fits(files):
+            files = [f for f in files if f.ref <= it.ref and (not video or f is it or media_kind(f.name) == "image")]
+            if not fits(files):
+                raise ArchiveError("這個固實壓縮檔解開後太大，不能線上查看")
+        wanted = {f.ref: self._path(ls, f) for f in files}
+        return {ref: p for ref, p in wanted.items() if not p.exists()}
+
+    def _from_solid(self, src: Path, ls: Listing, it: Item, out: Path, cancelled) -> None:
+        end = time.monotonic() + EXTRACT_SECONDS
+        with self._cond:
+            while not out.exists() and (ls.key, it.ref) not in self._failed and time.monotonic() < end:
+                run = self._solid.get(ls.key)
+                if run is None:
+                    wanted = self._wanted(ls, it)
+                    sizes = {f.ref: f.size for f in ls.media}
+                    self._prepare(ls, sum(sizes[ref] for ref in wanted), locked=True)
+                    self._solid[ls.key] = run = _Pass(wanted)
+                    threading.Thread(target=self._run_solid, args=(src, ls, run), daemon=True).start()
+                elif it.ref in run.done:
+                    return
+                if cancelled():
+                    raise Cancelled  # 已經開始的會在背景解完,其他檔案也用得到
+                self._cond.wait(0.5)
+
+    def _run_solid(self, src: Path, ls: Listing, run: _Pass) -> None:
         def ready(ref: int) -> None:
             with self._cond:
-                self._solid[ls.key].add(ref)
+                run.done.add(ref)
                 self._cond.notify_all()
         try:
-            _stream(src, list(ls.files), [], wanted, ls.mtime, ls.password, ready)
+            _stream(src, list(ls.files), [], run.wanted, ls.mtime, ls.password, ready)
         except (OSError, ArchiveError):
             pass
         finally:
             with self._cond:
-                self._failed.update((ls.key, r) for r, p in wanted.items() if not p.exists())
+                self._failed.update((ls.key, ref) for ref, p in run.wanted.items() if not p.exists())
                 del self._solid[ls.key]
                 self._cond.notify_all()
 
-    def _prepare(self, ls: Listing) -> None:
-        """建立這個壓縮檔的快取資料夾。每次有新的進來,就把最久沒用的清到上限以下。"""
+    def _prepare(self, ls: Listing, need: int, locked: bool = False) -> None:
+        """建立這個壓縮檔的快取資料夾,並把最久沒看的檔案清掉,放得下 need 個位元組。
+        同一個壓縮檔裡接著看的小檔案不用每次都算。"""
         d = self.dir / ls.key
-        if d.is_dir():
+        if d.is_dir() and need < CLEAN_AT:
             return
         self.dir.mkdir(mode=0o700, parents=True, exist_ok=True)
-        self.dir.chmod(0o700)  # 加密壓縮檔解開後的圖片也在這裡
+        self.dir.chmod(0o700)  # 加密壓縮檔解開後的檔案也在這裡
         d.mkdir(exist_ok=True)
-        with self._cond:
-            busy = {ls.key, *self._solid, *(k for k, _ in self._busy)}
-        total, old = 0, []
-        for p in self.dir.iterdir():
+        if need >= CLEAN_AT and shutil.disk_usage(d).free < need + GB:
+            raise ArchiveError("伺服器的磁碟空間不夠，解不開")
+        if locked:
+            busy = set(self._solid)
+        else:
+            with self._cond:
+                busy = set(self._solid)
+        total, old = need, []
+        for p in self.dir.glob("*/*"):
             try:
-                size = sum(f.stat().st_size for f in p.iterdir())
-                old.append((p.stat().st_mtime, size, p))
+                st = p.stat()
             except OSError:
                 continue
-            total += size
+            total += st.st_size
+            old.append((st.st_ctime, st.st_size, p))
         for used, size, p in sorted(old, key=lambda x: x[0]):
             if total <= MAX_CACHE:
                 break
-            if p.name not in busy and time.time() - used > 60:
-                shutil.rmtree(p, ignore_errors=True)
+            if p.parent.name not in busy and time.time() - used > 60:  # 剛寫好或正在看的不清
+                p.unlink(missing_ok=True)
                 total -= size
+                if p.parent != d:
+                    try:
+                        p.parent.rmdir()
+                    except OSError:
+                        pass  # 還有別的檔案

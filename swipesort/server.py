@@ -230,7 +230,9 @@ def make_handler(app: App):
                     return self._json({"passwords": app.passwords.items})
                 if url.path == "/api/jobs":
                     jobs = {name: queue.status() for name, queue in app.queues.items()}
-                    if q.get("path"):
+                    if q.get("i"):
+                        jobs["ahead"] = app.queues["video"].ahead((str(app.lib.archive_path(q.get("path", ""))), int(q["i"])))
+                    elif q.get("path"):
                         jobs["ahead"] = app.queues["video"].ahead(str(app.lib.file_path(q["path"])))
                     return self._json(jobs)
                 if url.path == "/api/folders":
@@ -259,10 +261,23 @@ def make_handler(app: App):
                         out = preview(src, app.cache_dir, size)
                     else:
                         def make(cancelled):
-                            image = app.archives.image(arc, i)
+                            image = app.archives.image(arc, i, cancelled)
                             return image, preview(image, app.cache_dir, size)
                         src, out = self._queued("archive", (str(arc), i, size), make)
                     return self._send_file(out or src, "image/jpeg" if out else None, "private, max-age=86400")
+                if url.path == "/api/archive/video":
+                    arc, i = app.lib.archive_path(q.get("path", "")), int(q.get("i", -1))
+
+                    def playable(cancelled):
+                        src = app.archives.video(arc, i, cancelled)
+                        return transcode.video(src, app.cache_dir, cancelled) if transcode.needs_transcode(src) else src
+                    out = app.archives.ready(arc, i, "video")
+                    if out and transcode.needs_transcode(out):
+                        out = transcode.cached(out, app.cache_dir)
+                    out = out or self._queued("video", (str(arc), i), playable)
+                    if not out:
+                        return self._error("這個影片轉不了檔", HTTPStatus.UNSUPPORTED_MEDIA_TYPE)
+                    return self._send_file(out, None, "private, max-age=86400")
                 if url.path in ("/api/file", "/api/preview", "/api/video"):
                     trash = q.get("trash") == "1"
                     src = app.lib.file_path(q.get("path", ""), trash=trash)

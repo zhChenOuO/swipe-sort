@@ -152,6 +152,24 @@ class ServerTest(unittest.TestCase):
                 self.req(path, body)
             self.assertEqual(e.exception.code, 401)
 
+    def test_video_in_archive(self):
+        import zipfile
+        clip = bytes(range(256)) * 8
+        with zipfile.ZipFile(self.lib.root / "a.zip", "w") as z:
+            z.writestr("c.mp4", clip)
+            z.writestr("d.jpg", b"x")
+        self.lib.scan()
+        self.assertEqual(self.get_json("/api/archive?path=a.zip")["items"][0]["kind"], "video")
+        for _ in range(2):
+            with self.req("/api/archive/video?path=a.zip&i=0", headers={"Range": "bytes=10-19"}) as r:
+                self.assertEqual((r.status, r.headers["Content-Type"]), (206, "video/mp4"))
+                self.assertEqual(r.read(), clip[10:20])
+        self.assertIsNone(self.get_json("/api/jobs?path=a.zip&i=0")["ahead"])
+        self.assert_status(404, "/api/archive/video?path=a.zip&i=1")
+        self.assert_status(404, "/api/archive/preview?path=a.zip&i=0")
+        self.cookie = None
+        self.assert_status(401, "/api/archive/video?path=a.zip&i=0")
+
     def test_move_many(self):
         out = self.get_json("/api/move", {"files": ["sub/v.mp4"], "target": "new"})
         self.assertEqual((out["files"], out["failed"]), ([["sub/v.mp4", "new/v.mp4"]], []))
