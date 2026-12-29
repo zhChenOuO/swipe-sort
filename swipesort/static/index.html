@@ -40,9 +40,17 @@
       <option value="-mtime">最新的在前</option>
       <option value="mtime">最舊的在前</option>
     </select>
+    <button id="dup-btn" class="chip" title="找出目前資料夾裡內容完全相同的檔案">⧉ 重複檔案</button>
+    <button id="pick-btn" class="chip" title="選取多個，再拖到左側的資料夾（也可以按住 Ctrl 或 Shift 點選）" aria-pressed="false">☑ 選取</button>
     <button id="arc-close" class="chip" hidden>← 離開壓縮檔</button>
     <span id="jobs" class="muted" title="正在載入和排隊的數量" hidden></span>
     <span id="view-count" class="muted"></span>
+  </div>
+  <div id="pick-bar" hidden>
+    <strong id="pick-count" role="status"></strong>
+    <button id="pick-move" class="chip">📁 搬移…</button>
+    <button id="pick-clear" class="chip">取消選取</button>
+    <span class="muted">拖到左側的資料夾，或按「搬移…」</span>
   </div>
   <div id="browse-grid"></div>
   <div id="stage">
@@ -78,6 +86,21 @@
   </div>
   <div id="grid"></div>
 </section>
+
+<section id="dup-view" hidden>
+  <div class="bar">
+    <button id="dup-back" class="chip">← 返回</button>
+    <strong>重複檔案</strong>
+    <span id="dup-summary" class="muted" role="status"></span>
+    <span class="spacer"></span>
+    <button id="dup-again" class="chip">重新尋找</button>
+    <button id="dup-stop" class="chip">停止</button>
+    <button id="dup-trash" class="chip danger">移到垃圾桶</button>
+  </div>
+  <progress id="dup-progress" aria-label="尋找進度" max="1" hidden></progress>
+  <p id="dup-help" class="muted">點圖片切換「保留」或「刪除」。每一組至少會保留一個。</p>
+  <div id="dup-list"></div>
+</section>
 </div>
 </div>
 
@@ -85,7 +108,7 @@
 
 <dialog id="move-dialog">
   <div class="move-top">
-    <strong>搬到哪個資料夾？</strong>
+    <strong id="move-title">搬到哪個資料夾？</strong>
     <button id="move-cancel" type="button" class="chip">取消</button>
   </div>
   <input id="move-filter" type="text" placeholder="篩選，或輸入新資料夾路徑（例如 Photos/精選）" autocomplete="off" autocapitalize="off" spellcheck="false">

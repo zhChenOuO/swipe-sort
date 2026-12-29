@@ -27,6 +27,13 @@ const state = {
   // 瀏覽模式:可以前後翻,不做任何決定
   browse: { items: [], index: 0, after: "", exhausted: false, loading: null },
 };
+// 選取多個:圖示(清單裡的物件)或左側的資料夾(路徑),一次只會有一種
+const picked = new Set();
+const pickedFolders = new Set();
+let picking = false; // 「選取」開著時,點圖示是選取,不是打開
+let iconAnchor = null;
+let folderAnchor = null; // 按 Shift 選一段時的起點
+let dnd = null; // 正在拖拉的東西
 const browsing = () => state.mode === "browse";
 const gridding = () => state.view !== "single";
 // 目前模式正在看的清單
@@ -71,6 +78,30 @@ function setPath(el, text) {
   el.replaceChildren(s);
 }
 
+// 目前檔案的路徑,每一段都可以點,在左側的目錄裡找到那個資料夾
+function showInfo(it, rest) {
+  setPath($("info"), rest);
+  if (!it) return;
+  const link = (text, folder) => {
+    const a = document.createElement("a");
+    a.href = "#";
+    a.draggable = false;
+    a.textContent = text;
+    a.title = `在左側目錄顯示「${folder || "全部"}」`;
+    a.onclick = (e) => { e.preventDefault(); revealFolder(folder, !e.detail); };
+    return a;
+  };
+  const folder = parentOf(it.arc ?? it.path); // 壓縮檔裡的圖片,找到壓縮檔所在的資料夾
+  const parts = [];
+  let at = "";
+  for (const name of folder ? folder.split("/") : []) {
+    at = at ? `${at}/${name}` : name;
+    parts.push(link(name, at), "/");
+  }
+  parts.push(link(folder ? it.path.slice(folder.length + 1) : it.path, folder));
+  $("info").firstChild.prepend(...parts);
+}
+
 function fmtSize(n) {
   const u = ["B", "KB", "MB", "GB", "TB"];
   let i = 0;
@@ -97,6 +128,9 @@ async function loadFolders() {
   state.stats = stats;
   if (!folders.some((f) => f.path === state.folder) && !stats.scanning) state.folder = "";
   for (let p = parentOf(state.folder); p; p = parentOf(p)) state.expanded.add(p);
+  const alive = new Set(folders.map((f) => f.path));
+  for (const p of pickedFolders) if (!alive.has(p)) pickedFolders.delete(p);
+  showPicked();
   updateCounts();
   if (stats.scanning) {
     toast("正在掃描資料夾，請稍候…");
@@ -123,7 +157,11 @@ function updateCounts() {
 const parentOf = (p) => (p.includes("/") ? p.slice(0, p.lastIndexOf("/")) : "");
 const isMobile = () => matchMedia("(max-width: 799px)").matches;
 
+let found = null; // 剛從路徑找到的資料夾,標示幾秒
+let foundTimer;
+
 function renderTree() {
+  if (dnd?.on) return void (dnd.stale = true); // 拖到一半換掉整棵樹,會找不到放下的位置
   const kids = new Map();
   for (const f of state.folders) {
     if (!f.path) continue;
@@ -136,11 +174,11 @@ function renderTree() {
     const children = kids.get(f.path) || [];
     const open = !f.path || state.expanded.has(f.path);
     const row = document.createElement("div");
-    row.className = `node${f.path === state.folder ? " sel" : ""}${f.pending ? "" : " done"}`;
+    row.className = `node${f.path === state.folder ? " sel" : ""}${f.pending ? "" : " done"}${f.path === found ? " found" : ""}${pickedFolders.has(f.path) ? " picked" : ""}`;
     row.dataset.path = f.path;
     row.setAttribute("role", "treeitem");
     row.setAttribute("aria-level", depth + 1);
-    row.setAttribute("aria-selected", f.path === state.folder);
+    row.setAttribute("aria-selected", f.path === state.folder || pickedFolders.has(f.path));
     if (children.length) row.setAttribute("aria-expanded", open);
     row.tabIndex = f.path === state.folder ? 0 : -1;
     row.style.paddingLeft = `${8 + depth * 16}px`;
@@ -158,7 +196,21 @@ function renderTree() {
     c.className = "c";
     c.textContent = `${f.archives ? `📦${f.archives} ` : ""}${f.pending}/${f.total}`;
     row.append(caret, n, c);
-    row.onclick = () => selectFolder(f.path);
+    if (f.path && f.path === state.folder) { // iPhone 沒有右鍵,長按也不會打開選單
+      const more = document.createElement("button");
+      more.type = "button";
+      more.className = "more";
+      more.tabIndex = -1; // 鍵盤用選單鍵或 Shift+F10
+      more.textContent = "⋯";
+      more.setAttribute("aria-label", `${baseName(f.path)} 的選單`);
+      more.onclick = (e) => {
+        e.stopPropagation();
+        const r = more.getBoundingClientRect();
+        folderMenu(f.path, r.left, r.bottom);
+      };
+      row.append(more);
+    }
+    row.onclick = (e) => clickFolder(e, f.path);
     rows.push(row);
     if (open) for (const k of children) add(k, depth + 1);
   };
@@ -210,11 +262,35 @@ function selectFolder(path) {
   for (let p = parentOf(path); p; p = parentOf(p)) state.expanded.add(p);
   save("expanded", JSON.stringify([...state.expanded]));
   if (isMobile()) document.body.classList.remove("menu-open");
-  if (path === state.folder) return renderTree();
+  const leave = !$("dup-view").hidden;
+  if (leave) hideDupes();
+  if (path === state.folder) return leave ? void reload() : renderTree();
   state.folder = path;
   save("folder", path);
   updateCounts();
   reload();
+}
+
+// 只在目錄裡展開並捲動到 path,不換資料夾,目前看的檔案不會跑掉
+function revealFolder(path, byKey) {
+  while (path && !state.folders.some((f) => f.path === path)) path = parentOf(path);
+  for (let p = parentOf(path); p; p = parentOf(p)) state.expanded.add(p);
+  save("expanded", JSON.stringify([...state.expanded]));
+  if (isMobile()) document.body.classList.add("menu-open");
+  else if (document.body.classList.contains("menu-closed")) {
+    document.body.classList.remove("menu-closed");
+    save("menu", "open");
+  }
+  found = path;
+  renderTree();
+  const row = [...$("tree").children].find((r) => r.dataset.path === path);
+  row?.scrollIntoView({ block: "center" });
+  if (byKey) focusNode(row); // 用滑鼠點的不移動焦點,方向鍵才能繼續換張
+  clearTimeout(foundTimer);
+  foundTimer = setTimeout(() => {
+    found = null;
+    $("tree").querySelector(".found")?.classList.remove("found");
+  }, 4000);
 }
 
 if (load("menu", "open") === "closed") document.body.classList.add("menu-closed");
@@ -325,7 +401,7 @@ const thumbs = {
   busy: new Set(),
   over: new Set(), // 超過上限、先不排的
   limit: 100,
-  seen: new IntersectionObserver((entries) => {
+  onSeen(entries) {
     for (const { target, isIntersecting } of entries) {
       thumbs.waiting.delete(target);
       thumbs.over.delete(target);
@@ -337,7 +413,12 @@ const thumbs = {
       thumbs.over.add(img);
     }
     thumbs.next();
-  }, { root: $("browse-grid"), rootMargin: "300px" }),
+  },
+  observe(img, root) {
+    img.seenBy = this.seen[root] ??= new IntersectionObserver(this.onSeen, { root: $(root), rootMargin: "300px" });
+    img.seenBy.observe(img);
+  },
+  seen: {},
   next() {
     if (!this.waiting.size && this.over.size) {
       for (const img of [...this.over].slice(-this.limit)) { this.over.delete(img); this.waiting.add(img); }
@@ -346,14 +427,14 @@ const thumbs = {
     for (const img of this.waiting) {
       if (this.busy.size >= 4) return;
       this.waiting.delete(img);
-      this.seen.unobserve(img);
+      img.seenBy.unobserve(img);
       this.busy.add(img);
       img.src = img.dataset.src;
     }
   },
   done(img) { if (this.busy.delete(img)) this.next(); },
   cancel(img) {
-    this.seen.unobserve(img);
+    img.seenBy?.unobserve(img);
     this.waiting.delete(img);
     this.over.delete(img);
     if (!this.busy.delete(img)) return;
@@ -508,12 +589,13 @@ function showEmpty(cur, exhausted, text) {
 function render() {
   $("arc-close").hidden = !(browsing() && state.browse.arc);
   $("arc-close").title = state.browse.arc ?? "";
+  document.body.classList.toggle("in-archive", !$("arc-close").hidden);
   if (browsing()) return renderBrowse();
   // 處理完最後一個時,退回前面跳過、還沒決定的
   if (state.exhausted) state.pos = Math.min(state.pos, Math.max(0, state.queue.length - 1));
   const cur = current();
   showEmpty(cur, state.exhausted, "這個資料夾已經整理完了 🎉");
-  setPath($("info"), cur ? `${cur.path} · ${fmtSize(cur.size)} · ${fmtDate(cur.mtime)}` : "");
+  showInfo(cur, cur ? ` · ${fmtSize(cur.size)} · ${fmtDate(cur.mtime)}` : "");
   for (const id of ["trash-action", "keep-action"]) $(id).disabled = !cur;
   $("prev-action").disabled = state.pos <= 0;
   $("next-action").disabled = !cur || (state.pos >= state.queue.length - 1 && state.exhausted);
@@ -584,7 +666,7 @@ function renderStrip() {
     p = thumb("prev none", null, "");
   } else if (prev.batch) {
     p = thumb("prev", null, "");
-    p.textContent = `${prev.decision === "trash" ? "✕" : "✓"}${prev.batch}`;
+    p.textContent = `${{ trash: "✕", keep: "✓", move: "➜" }[prev.decision]}${prev.batch}`;
     p.style.color = prev.decision === "trash" ? "var(--bad)" : "var(--good)";
     p.style.fontSize = "13px";
   } else {
@@ -639,6 +721,7 @@ $("mute-btn").onclick = () => {
 // ---------- 決定 ----------
 
 async function decide(decision, target) {
+  if (picked.size) return toast(`已選取 ${picked.size} 個，這個動作一次只能處理一個，請先取消選取`);
   const pos = state.pos;
   const item = current();
   const card = topCard();
@@ -683,9 +766,11 @@ async function undo() {
     const top = state.history.at(-1);
     if (item.batch) {
       if (top?.batch) state.history.pop();
-      const what = item.undone === "trash" ? "從垃圾桶救回" : "取消保留";
-      toast(`已整批${what}（${item.batch} 個）${item.failed?.length ? `，${item.failed.length} 個失敗` : ""}`);
+      const what = { trash: "從垃圾桶救回", keep: "取消保留", move: "搬回原位" }[item.undone];
+      if (item.moved) followFolders(item.moved);
+      toast(`已整批${what}（${item.batch} 個）${item.failed?.length ? `，${item.failed.length} 個失敗：${item.failed[0]}` : ""}`);
       await loadFolders();
+      if (!$("dup-view").hidden) return loadDupes();
       return browsing() && state.browse.arc ? undefined : reload();
     }
     if (top?.item?.path === item.path) state.history.pop();
@@ -840,7 +925,7 @@ function makeIcon(it) {
   } else {
     img.dataset.src = itemUrl(it, state.view === "s" ? 200 : 400);
     pic.append(img);
-    thumbs.seen.observe(img);
+    thumbs.observe(img, "browse-grid");
   }
   const name = document.createElement("div");
   name.className = "name";
@@ -855,7 +940,8 @@ function makeIcon(it) {
   if (it.decision === "keep") mark("mark", "✓");
   if (it.kind === "video") mark("vid", "▶");
   el.setAttribute("aria-label", name.textContent);
-  el.onclick = () => {
+  el.onclick = (e) => {
+    if (!it.arc && (picking || picked.size || e.shiftKey || e.ctrlKey || e.metaKey)) return pickIcon(el, e.shiftKey);
     gridSelect(iconIndex(el));
     it.kind === "archive" ? openArchive(it.path) : setView("single");
   };
@@ -872,6 +958,7 @@ function renderGrid() {
   preloadAround([], 0);
   if (gridOf.items !== items || gridOf.view !== state.view) {
     [...grid.children].forEach(discard);
+    clearPicked();
     grid.className = state.view;
     grid.scrollTop = 0;
     gridOf = { items, view: state.view };
@@ -879,6 +966,8 @@ function renderGrid() {
   const focused = grid.contains(document.activeElement);
   const have = new Set(items);
   for (const el of [...grid.children]) if (!have.has(el.item)) discard(el);
+  for (const it of picked) if (!have.has(it)) picked.delete(it);
+  showPicked();
   let el = grid.firstElementChild;
   for (const it of items) {
     if (el?.item === it) el = el.nextElementSibling;
@@ -892,6 +981,7 @@ function renderGrid() {
 }
 
 function dropGrid() {
+  clearPicked();
   [...$("browse-grid").children].forEach(discard);
   gridOf = {};
 }
@@ -959,8 +1049,8 @@ function renderBrowse() {
   $("view-count").textContent = "";
   placeCards(cur, [b.items[b.index + 1], b.items[b.index - 1]]);
   const total = b.exhausted ? b.items.length : `${b.items.length}+`;
-  setPath($("info"), cur
-    ? `${cur.path} · ${fmtSize(cur.size)} · ${fmtDate(cur.mtime)}${cur.decision === "keep" ? " · ✓ 已保留" : ""} · ${b.index + 1}/${total}`
+  showInfo(cur, cur
+    ? ` · ${fmtSize(cur.size)} · ${fmtDate(cur.mtime)}${cur.decision === "keep" ? " · ✓ 已保留" : ""} · ${b.index + 1}/${total}`
     : "");
   $("prev-action").disabled = b.index <= 0;
   $("next-action").disabled = !cur || (b.index >= b.items.length - 1 && b.exhausted);
@@ -1012,10 +1102,62 @@ const menu = $("item-menu");
 function openMenu(x, y) {
   const item = list().items[list().index];
   if (!item || item.arc || item.kind === "archive") return false; // 壓縮檔只能看
+  if (picked.has(item)) return showMenu([[`📁 搬移選取的 ${picked.size} 個…`, () => openMove()], ["取消選取", clearPicked], ["↶ 還原上一步", undo]], x, y);
+  clearPicked();
   const options = browsing()
-    ? [["✕ 刪除（移到垃圾桶）", () => browseTrash(item), "bad"], ["↶ 還原上一步", undo]]
+    ? [["✕ 刪除（移到垃圾桶）", () => browseTrash(item), "bad"], ["📁 搬移…", () => openMove({ files: [item], folders: [] })],
+      ["↶ 還原上一步", undo]]
     : [["✓ 保留", () => decide("keep")], ["✕ 刪除（移到垃圾桶）", () => decide("trash"), "bad"],
-      ["📁 搬移…", openMove], ["↶ 還原上一步", undo]];
+      ["📁 搬移…", () => openMove()], ["↶ 還原上一步", undo]];
+  return showMenu(options, x, y);
+}
+
+function folderMenu(path, x, y) {
+  if (pickedFolders.size > 1 && pickedFolders.has(path)) {
+    return showMenu([[`📁 搬移選取的 ${pickedFolders.size} 個資料夾…`, () => openMove()], ["取消選取", clearPicked], ["↶ 還原上一步", undo]], x, y);
+  }
+  const options = [["⧉ 找出重複檔案", () => openDupes(path)]];
+  if (path) options.push(["📁 搬移資料夾…", () => openMove({ files: [], folders: [path] })], ["✕ 移除資料夾（移到垃圾桶）", () => trashFolder(path), "bad"]);
+  return showMenu([...options, ["↶ 還原上一步", undo]], x, y);
+}
+
+$("tree").addEventListener("contextmenu", (e) => {
+  const row = e.target.closest(".node");
+  if (!row) return;
+  e.preventDefault();
+  const r = row.getBoundingClientRect();
+  const byKey = !e.clientX && !e.clientY;
+  if (!byKey) focusNode(row); // 選單關掉後,焦點回到這個資料夾
+  folderMenu(row.dataset.path, byKey ? r.left + 40 : e.clientX, byKey ? r.bottom : e.clientY);
+});
+$("tree").addEventListener("scroll", closeMenu, { passive: true });
+
+let removing = false;
+async function trashFolder(path) {
+  if (removing) return;
+  removing = true;
+  try {
+    const f = await api(`/api/folder-info?${q(path)}`);
+    const kinds = [["圖片", f.image], ["影片", f.video], ["壓縮檔", f.archive], ["其他檔案", f.other]]
+      .filter(([, n]) => n).map(([k, n]) => `${k} ${n} 個`).join("、");
+    const kept = f.kept ? `\n其中 ${f.kept} 個已經標成保留，也會一起移走。` : "";
+    if (!confirm(`把資料夾「${path}」和所有子資料夾移到垃圾桶？\n${kinds || "沒有檔案"}（${fmtSize(f.bytes)}）${kept}\n之後可以用「還原上一步」整批撤回。`)) return;
+    toast("處理中…");
+    const r = await api("/api/trash-folder", { path, files: f.files });
+    if (r.count) state.history.push({ batch: r.count, decision: "trash" });
+    if (state.folder === path || state.folder.startsWith(path + "/")) save("folder", state.folder = parentOf(path));
+    await loadFolders();
+    if ($("dup-view").hidden) reload(); else await loadDupes();
+    toast(r.failed.length ? `移走 ${r.count} 個，${r.failed.length} 個失敗：${r.failed[0]}`
+      : `已把「${baseName(path)}」的 ${r.count} 個檔案移到垃圾桶${r.left ? "，隱藏檔案留在原位" : ""}`);
+  } catch (e) {
+    toast(`沒移除成功：${e.message}`);
+  } finally {
+    removing = false;
+  }
+}
+
+function showMenu(options, x, y) {
   menu.replaceChildren(...options.map(([text, fn, cls]) => {
     const b = document.createElement("button");
     b.type = "button";
@@ -1172,6 +1314,7 @@ $("sort-view").addEventListener("wheel", (e) => {
 // ---------- 垃圾桶 ----------
 
 async function showTrash() {
+  hideDupes();
   $("sort-view").hidden = true;
   $("trash-view").hidden = false;
   topCard()?.querySelector("video")?.pause();
@@ -1191,9 +1334,11 @@ async function loadTrash() {
     thumb.className = "thumb";
     const img = document.createElement("img");
     img.loading = "lazy";
-    img.src = previewUrl(it.trash_path, 400, true);
-    img.onerror = () => { img.replaceWith(it.kind === "video" ? "🎬" : "🖼"); };
-    thumb.append(img);
+    if (it.kind === "image" || it.kind === "video") {
+      img.src = previewUrl(it.trash_path, 400, true);
+      img.onerror = () => { img.replaceWith(it.kind === "video" ? "🎬" : "🖼"); };
+      thumb.append(img);
+    } else thumb.append(it.kind === "archive" ? "📦" : "📄");
     const name = document.createElement("div");
     name.className = "name";
     setPath(name, it.path);
@@ -1238,6 +1383,182 @@ $("purge-btn").onclick = async () => {
   await loadTrash();
 };
 
+// ---------- 重複檔案 ----------
+
+// groups:每組是內容相同的檔案,第一個是伺服器建議留下的。del:要刪除的 id
+const dupes = { run: 0, groups: [], del: new Set(), shown: 0, timer: null, folder: "" };
+const DUP_PAGE = 60;
+
+async function openDupes(folder) {
+  topCard()?.querySelector("video")?.pause();
+  if (isMobile()) document.body.classList.remove("menu-open");
+  clearDupes();
+  $("sort-view").hidden = $("trash-view").hidden = true;
+  $("dup-view").hidden = false;
+  document.body.classList.add("dupes");
+  $("dup-summary").textContent = "";
+  dropGrid();
+  stage.querySelectorAll(".card").forEach(discard);
+  try {
+    const s = await api("/api/duplicates?groups=0");
+    // 同一個資料夾已經找過(或正在找)就直接看結果
+    if (!s.running && !(s.finished_at && !s.error && s.folder === folder)) await api("/api/duplicates/start", { folder });
+    await loadDupes();
+  } catch (e) { toast(e.message); }
+}
+
+function hideDupes() {
+  clearTimeout(dupes.timer);
+  if ($("dup-view").hidden) return;
+  clearDupes();
+  $("dup-view").hidden = true;
+  document.body.classList.remove("dupes");
+  $("sort-view").hidden = false;
+}
+
+function clearDupes() {
+  $("dup-list").querySelectorAll("img").forEach((img) => thumbs.cancel(img));
+  $("dup-list").replaceChildren();
+  Object.assign(dupes, { groups: [], del: new Set(), shown: 0 });
+  dupSummary();
+}
+
+async function loadDupes() {
+  clearTimeout(dupes.timer);
+  const s = await api("/api/duplicates");
+  if ($("dup-view").hidden) return;
+  clearDupes();
+  dupes.run = s.run;
+  dupes.folder = s.folder;
+  $("dup-stop").hidden = $("dup-progress").hidden = !s.running;
+  $("dup-again").hidden = s.running;
+  const where = s.folder || "全部";
+  if (s.running) {
+    const p = s.total ? s.done / s.total : 0;
+    $("dup-progress").value = p;
+    $("dup-summary").textContent = `「${where}」${s.stage === "edge" ? `1/2 比對大小相同的檔案：${s.done}/${s.total}`
+      : `2/2 比對完整內容：${fmtSize(s.done)} / ${fmtSize(s.total)}`}`;
+    dupes.timer = setTimeout(() => loadDupes().catch((e) => toast(e.message)), 1000);
+    return;
+  }
+  dupes.groups = s.groups;
+  for (const g of s.groups) for (const it of g.slice(1)) dupes.del.add(it.id);
+  dupes.note = `「${where}」${s.error ? `${s.error} · ` : ""}${s.groups.length ? "" : s.error ? "" : "沒有重複的檔案"}`
+    + (s.unreadable && !s.error ? `（${s.unreadable} 個檔案讀不到或已經改過）` : "");
+  dupSummary();
+  dupMore();
+}
+
+function dupSummary() {
+  const gone = dupes.groups.flat().filter((i) => dupes.del.has(i.id));
+  const n = dupes.groups.length;
+  $("dup-trash").hidden = $("dup-help").hidden = !n;
+  $("dup-trash").disabled = !gone.length;
+  $("dup-trash").textContent = `把 ${gone.length} 個移到垃圾桶（${fmtSize(gone.reduce((a, i) => a + i.size, 0))}）`;
+  $("dup-summary").textContent = (dupes.note ?? "") + (n ? ` ${n} 組` : "");
+}
+
+function dupMore() {
+  const l = $("dup-list");
+  while (dupes.shown < dupes.groups.length && l.scrollHeight - l.scrollTop - l.clientHeight < 800) {
+    l.append(...dupes.groups.slice(dupes.shown, dupes.shown += DUP_PAGE).map(dupGroup));
+  }
+}
+$("dup-list").addEventListener("scroll", dupMore, { passive: true });
+
+function dupGroup(items) {
+  const box = document.createElement("section");
+  box.className = "dup";
+  const top = document.createElement("div");
+  top.className = "dup-top";
+  const label = document.createElement("span");
+  label.textContent = `${items.length} 個相同 · 每個 ${fmtSize(items[0].size)}`;
+  const all = document.createElement("button");
+  all.type = "button";
+  all.className = "chip";
+  top.append(label, all);
+  const row = document.createElement("div");
+  row.className = "dup-items";
+  const update = () => {
+    for (const b of row.children) {
+      const del = dupes.del.has(b.item.id);
+      b.classList.toggle("del", del);
+      b.setAttribute("aria-pressed", del);
+      b.querySelector(".state").textContent = del ? "✕ 刪除" : "✓ 保留";
+    }
+    all.textContent = items.some((i) => dupes.del.has(i.id)) ? "這組全部保留" : "只保留第一個";
+    dupSummary();
+  };
+  all.onclick = () => {
+    const any = items.some((i) => dupes.del.has(i.id));
+    items.forEach((it, i) => (any || !i ? dupes.del.delete(it.id) : dupes.del.add(it.id)));
+    update();
+  };
+  row.append(...items.map((it) => {
+    const b = document.createElement("button");
+    b.type = "button";
+    b.className = "dup-item";
+    b.item = it;
+    b.title = `${it.path}\n${fmtDate(it.mtime)}`;
+    const pic = document.createElement("div");
+    pic.className = "pic";
+    const img = document.createElement("img");
+    img.alt = "";
+    img.draggable = false;
+    img.dataset.src = itemUrl(it, 400);
+    img.onload = () => thumbs.done(img);
+    img.onerror = () => { thumbs.done(img); img.replaceWith(it.kind === "video" ? "🎬" : "🖼"); };
+    pic.append(img);
+    thumbs.observe(img, "dup-list");
+    const line = (cls, text) => { const d = document.createElement("div"); d.className = cls; d.textContent = text; return d; };
+    const dir = line("dir", "");
+    setPath(dir, parentOf(it.path) || "（根目錄）");
+    b.append(pic, line("name", `${it.kind === "video" ? "▶ " : ""}${baseName(it.path)}${it.decision === "keep" ? "（已保留）" : ""}`),
+      dir, line("state", ""));
+    b.onclick = () => {
+      if (dupes.del.has(it.id)) dupes.del.delete(it.id);
+      else if (items.filter((i) => !dupes.del.has(i.id)).length > 1) dupes.del.add(it.id);
+      else return toast("每一組至少要保留一個，請先選另一個保留");
+      update();
+    };
+    return b;
+  }));
+  box.append(top, row);
+  update();
+  return box;
+}
+
+$("dup-btn").onclick = () => openDupes(state.folder);
+$("dup-back").onclick = async () => {
+  hideDupes();
+  await loadFolders().catch((e) => toast(e.message));
+  reload();
+};
+$("dup-again").onclick = async () => {
+  try {
+    await api("/api/duplicates/start", { folder: dupes.folder });
+    await loadDupes();
+  } catch (e) { toast(e.message); }
+};
+$("dup-stop").onclick = () => api("/api/duplicates/stop", {}).catch((e) => toast(e.message));
+$("dup-trash").onclick = async () => {
+  const items = dupes.groups.flat().filter((i) => dupes.del.has(i.id));
+  const size = fmtSize(items.reduce((a, i) => a + i.size, 0));
+  if (!confirm(`把 ${items.length} 個重複檔案（${size}）移到垃圾桶？\n每一組都會留下至少一個相同的檔案，包含還沒捲到的組。\n之後可以用「還原上一步」整批撤回。`)) return;
+  $("dup-trash").disabled = true;
+  toast("處理中…");
+  try {
+    const r = await api("/api/duplicates/trash", { run: dupes.run, ids: items.map((i) => i.id) });
+    if (r.count) state.history.push({ batch: r.count, decision: "trash" });
+    await loadFolders();
+    await loadDupes();
+    toast(`已把 ${r.count} 個移到垃圾桶${r.failed.length ? `，${r.failed.length} 個沒有刪除：${r.failed[0]}` : ""}`);
+  } catch (e) {
+    toast(e.message);
+    dupSummary();
+  }
+};
+
 // ---------- 其他控制 ----------
 
 $("rescan-btn").onclick = async () => {
@@ -1278,6 +1599,13 @@ $("trash-action").onclick = () => decide("trash");
 $("keep-action").onclick = () => decide("keep");
 $("undo-action").onclick = undo;
 $("move-action").onclick = () => openMove();
+$("pick-move").onclick = () => openMove();
+$("pick-clear").onclick = () => clearPicked();
+$("pick-btn").onclick = () => {
+  if (picking || picked.size) return clearPicked();
+  picking = true;
+  showPicked();
+};
 $("prev-action").onclick = () => go(-1);
 $("next-action").onclick = () => go(1);
 $("mode-btn").onclick = () => setMode(browsing() ? "sort" : "browse");
@@ -1286,8 +1614,12 @@ $("mode-btn").onclick = () => setMode(browsing() ? "sort" : "browse");
 
 const recentTargets = () => { try { return JSON.parse(load("recent", "[]")) || []; } catch { return []; } };
 
-function openMove() {
-  if (browsing() || !current() || state.busy) return;
+// 要搬的東西:指定的、選取的;都沒有時是整理模式目前這一個
+let moving = null;
+function openMove(sel = selection()) {
+  if (state.busy || (!sel && (browsing() || !current()))) return;
+  moving = sel;
+  $("move-title").textContent = sel ? `把${describe(sel)}搬到哪個資料夾？` : "搬到哪個資料夾？";
   $("move-filter").value = "";
   renderMoveList();
   $("move-dialog").showModal();
@@ -1296,11 +1628,11 @@ function openMove() {
 
 function renderMoveList() {
   const item = current();
-  if (!item) return;
-  const here = parentOf(item.path);
+  if (!moving && !item) return;
+  const sel = moving ?? { files: [item], folders: [] };
   const q = $("move-filter").value.trim().replace(/^\/+|\/+$/g, "");
   const ql = q.toLowerCase();
-  const all = state.folders.map((f) => f.path).filter((p) => p !== here);
+  const all = state.folders.map((f) => f.path).filter((p) => canMove(sel, p));
   const match = (p) => !ql || p.toLowerCase().includes(ql);
   const opt = (path, label, cls = "") => {
     const b = document.createElement("button");
@@ -1312,8 +1644,8 @@ function renderMoveList() {
   };
   const head = (t) => { const d = document.createElement("div"); d.className = "move-head"; d.textContent = t; return d; };
   const rows = [];
-  if (q && q !== here && !all.includes(q)) rows.push(opt(q, `＋ 新增資料夾並搬過去：${q}`, "new"));
-  const recent = recentTargets().filter((p) => p !== here && match(p));
+  if (q && canMove(sel, q) && !all.includes(q)) rows.push(opt(q, `＋ 新增資料夾並搬過去：${q}`, "new"));
+  const recent = recentTargets().filter((p) => canMove(sel, p) && match(p));
   if (recent.length) rows.push(head("最近用過"), ...recent.map((p) => opt(p)));
   const rest = all.filter(match);
   if (rest.length) rows.push(head("所有資料夾"), ...rest.slice(0, 300).map((p) => opt(p)));
@@ -1324,7 +1656,7 @@ function renderMoveList() {
 function moveTo(path) {
   $("move-dialog").close();
   save("recent", JSON.stringify([path, ...recentTargets().filter((p) => p !== path)].slice(0, 8)));
-  decide("move", path);
+  if (moving) moveTogether(moving, path); else decide("move", path);
 }
 
 $("move-filter").oninput = renderMoveList;
@@ -1335,9 +1667,10 @@ $("move-cancel").onclick = () => $("move-dialog").close();
 $("move-dialog").onclick = (e) => { if (e.target === $("move-dialog")) $("move-dialog").close(); };
 
 document.addEventListener("keydown", (e) => {
-  if (!$("trash-view").hidden || document.querySelector("dialog[open]") || e.metaKey || e.ctrlKey) return;
+  if (!$("trash-view").hidden || !$("dup-view").hidden || document.querySelector("dialog[open]") || e.metaKey || e.ctrlKey) return;
   // 用鍵盤把焦點移到按鈕上時,空白鍵和 Enter 是按下那個按鈕
-  if ((e.key === " " || e.key === "Enter") && e.target.matches?.("button:focus-visible")) return;
+  if ((e.key === " " || e.key === "Enter") && e.target.matches?.("button:focus-visible, #info a:focus-visible")) return;
+  if (e.key === "Escape" && (picking || selection())) return clearPicked();
   if (gridding()) {
     if (e.key === "Escape") return browsing() ? closeArchive() : undefined;
     const cols = getComputedStyle($("browse-grid")).gridTemplateColumns.split(" ").length;
@@ -1370,6 +1703,235 @@ document.addEventListener("keydown", (e) => {
     if (v) { e.preventDefault(); v.paused ? v.play().catch(() => {}) : v.pause(); }
   }
 });
+
+// ---------- 選取多個、拖拉到資料夾 ----------
+
+function clickFolder(e, path) {
+  if (path && (e.ctrlKey || e.metaKey || e.shiftKey)) {
+    clearPicked("files");
+    const rows = [...$("tree").children].map((r) => r.dataset.path);
+    const from = rows.indexOf(folderAnchor);
+    if (e.shiftKey && from >= 0) {
+      const to = rows.indexOf(path);
+      for (const p of rows.slice(Math.min(from, to), Math.max(from, to) + 1)) if (p) pickedFolders.add(p);
+    } else {
+      pickedFolders.has(path) ? pickedFolders.delete(path) : pickedFolders.add(path);
+      folderAnchor = path;
+    }
+    showPicked();
+    return renderTree();
+  }
+  clearPicked("folders");
+  selectFolder(path);
+}
+
+function pickIcon(el, range) {
+  const it = el.item;
+  if (it.kind === "archive") return toast("壓縮檔不能單獨搬移，可以搬移整個資料夾");
+  clearPicked("folders");
+  const { items } = list();
+  const from = items.indexOf(iconAnchor);
+  if (range && from >= 0) {
+    const to = items.indexOf(it);
+    for (const i of items.slice(Math.min(from, to), Math.max(from, to) + 1)) if (i.kind !== "archive") picked.add(i);
+  } else {
+    picked.has(it) ? picked.delete(it) : picked.add(it);
+    iconAnchor = it;
+  }
+  gridSelect(iconIndex(el));
+  showPicked();
+}
+
+function clearPicked(what) {
+  if (what !== "folders") { picked.clear(); picking = false; iconAnchor = null; }
+  if (what !== "files") {
+    folderAnchor = null;
+    if (pickedFolders.size) { pickedFolders.clear(); renderTree(); }
+  }
+  showPicked();
+}
+
+function showPicked() {
+  for (const el of $("browse-grid").children) {
+    el.classList.toggle("picked", picked.has(el.item));
+    if (picking || picked.size) el.setAttribute("aria-pressed", picked.has(el.item)); else el.removeAttribute("aria-pressed");
+  }
+  const sel = selection();
+  $("pick-btn").setAttribute("aria-pressed", picking || picked.size > 0);
+  $("pick-bar").hidden = !picking && !sel;
+  $("pick-count").textContent = sel ? `已選取${describe(sel)}` : "點圖示選取";
+  $("pick-move").disabled = !sel;
+}
+
+function selection() {
+  return picked.size || pickedFolders.size ? { files: [...picked], folders: [...pickedFolders] } : null;
+}
+const describe = ({ files, folders }) => (folders.length === 1 ? `「${baseName(folders[0])}」`
+  : folders.length ? ` ${folders.length} 個資料夾` : files.length === 1 ? `「${baseName(files[0].path)}」` : ` ${files.length} 個檔案`);
+const inside = (path, folder) => path === folder || path.startsWith(folder + "/");
+const canMove = ({ files, folders }, target) => !folders.some((f) => inside(target, f))
+  && [...files.map((i) => i.path), ...folders].some((p) => parentOf(p) !== target);
+
+// 資料夾換了位置,目前的資料夾和展開的狀態跟著走
+function followFolders(moved) {
+  const follow = (p) => {
+    const m = moved.find(([from]) => inside(p, from));
+    return m ? m[1] + p.slice(m[0].length) : p;
+  };
+  save("folder", state.folder = follow(state.folder));
+  state.expanded = new Set([...state.expanded].map(follow));
+  save("expanded", JSON.stringify([...state.expanded]));
+}
+
+let movingNow = false;
+async function moveTogether(sel, target) {
+  if (movingNow || !canMove(sel, target)) return;
+  const where = target || "全部（最上層）";
+  if (sel.folders.length && !confirm(`把${describe(sel)}搬到「${where}」？\n資料夾裡的所有檔案會一起搬過去。之後可以用「還原上一步」撤回。`)) return;
+  movingNow = true;
+  try {
+    toast("搬移中…");
+    const r = await api("/api/move", { files: sel.files.map((i) => i.path), folders: sel.folders, target, settle: !browsing() });
+    const all = [...r.files, ...r.folders];
+    if (all.length) state.history.push({ batch: all.length, decision: "move" });
+    clearPicked();
+    if (r.folders.length) {
+      followFolders(r.folders);
+      await loadFolders();
+      if ($("dup-view").hidden) reload(); else await loadDupes();
+    } else {
+      relocate(sel.files, new Map(r.files));
+      await loadFolders();
+    }
+    const renamed = all.filter(([a, b]) => baseName(a) !== baseName(b)).length;
+    toast(`已搬 ${all.length} 個到「${where}」${renamed ? `，${renamed} 個因為同名改了名字` : ""}`
+      + (r.failed.length ? `，${r.failed.length} 個失敗：${r.failed[0]}` : ""));
+  } catch (e) {
+    toast(`沒搬成功：${e.message}`);
+  } finally {
+    movingNow = false;
+  }
+}
+
+// 只更新搬走的那幾個,其他圖示和捲動的位置不變
+function relocate(files, moved) {
+  const l = list();
+  for (const it of files) {
+    const to = moved.get(it.path);
+    const i = l.items.indexOf(it);
+    if (!to || i < 0) continue;
+    l.items.splice(i, 1);
+    if (i < l.index) l.index--;
+    if (!browsing() || (state.folder && !inside(to, state.folder))) continue;
+    const entry = { ...it, path: to }; // 瀏覽模式:新的位置也在這個資料夾裡
+    let at = l.items.findIndex((x) => compare(x, entry) > 0);
+    if (at < 0) {
+      if (!l.exhausted) continue; // 還沒載入到那裡,捲下去就會看到
+      at = l.items.length;
+    }
+    l.items.splice(at, 0, entry);
+    if (at <= l.index && l.items.length > 1) l.index++;
+  }
+  l.index = Math.max(0, Math.min(l.index, l.items.length - 1));
+  render();
+}
+
+// 不用瀏覽器內建的拖放:Firefox 不能拖按鈕,而且拖到一半不能捲動目錄。觸控用「搬移…」
+function dndStart(e, sel) {
+  if (e.button || e.pointerType === "touch" || e.ctrlKey || e.metaKey || e.shiftKey || movingNow || e.target.closest(".more, .caret")) return;
+  dnd = { sel, x: e.clientX, y: e.clientY, sx: e.clientX, sy: e.clientY, id: e.pointerId };
+}
+$("tree").addEventListener("pointerdown", (e) => {
+  const path = e.target.closest(".node")?.dataset.path;
+  if (path) dndStart(e, () => ({ files: [], folders: pickedFolders.has(path) ? [...pickedFolders] : [path] }));
+});
+$("browse-grid").addEventListener("pointerdown", (e) => {
+  const it = e.target.closest(".icon")?.item;
+  if (it && !it.arc && it.kind !== "archive") dndStart(e, () => ({ files: picked.has(it) ? [...picked] : [it], folders: [] }));
+});
+addEventListener("pointermove", (e) => {
+  if (!dnd || e.pointerId !== dnd.id) return;
+  if (!e.buttons) return dndEnd(); // 在視窗外放開
+  dnd.x = e.clientX;
+  dnd.y = e.clientY;
+  if (!dnd.on) {
+    if (Math.hypot(dnd.x - dnd.sx, dnd.y - dnd.sy) < 6) return;
+    dnd.sel = dnd.sel();
+    dnd.on = true;
+    closeMenu();
+    document.body.classList.add("dnd");
+    // 目錄收起來時,拖曳期間先打開
+    const cls = isMobile() ? "menu-open" : "menu-closed";
+    if (document.body.classList.contains(cls) !== isMobile()) {
+      document.body.classList.toggle(cls);
+      dnd.restore = cls;
+    }
+    dnd.ghost = document.createElement("div");
+    dnd.ghost.id = "dnd-ghost";
+    document.body.append(dnd.ghost);
+    dnd.timer = setInterval(dndTick, 50);
+  }
+  dndTick();
+});
+
+// 找出滑鼠下的資料夾。靠近目錄的上下邊緣會捲動,停在收合的資料夾上會展開
+function dndTick() {
+  const tree = $("tree");
+  const box = tree.getBoundingClientRect();
+  const overTree = dnd.x >= box.left && dnd.x <= box.right;
+  if (overTree && dnd.y < box.top + 32) tree.scrollTop -= 12;
+  if (overTree && dnd.y > box.bottom - 32) tree.scrollTop += 12;
+  const row = document.elementFromPoint(dnd.x, dnd.y)?.closest(".node");
+  const ok = row && canMove(dnd.sel, row.dataset.path);
+  if (row !== dnd.row) {
+    dnd.row?.classList.remove("drop");
+    dnd.row = row;
+    dnd.since = performance.now();
+  }
+  row?.classList.toggle("drop", !!ok);
+  dnd.target = ok ? row.dataset.path : null;
+  dnd.ghost.className = ok ? "" : "no";
+  const what = describe(dnd.sel).trim();
+  dnd.ghost.textContent = ok ? `${what} → ${baseName(row.dataset.path) || "全部（最上層）"}` : what;
+  dnd.ghost.style.transform = `translate(${Math.min(dnd.x + 14, innerWidth - dnd.ghost.offsetWidth - 4)}px, ${Math.min(dnd.y + 14, innerHeight - 36)}px)`;
+  if (row?.getAttribute("aria-expanded") === "false" && performance.now() - dnd.since > 700) {
+    const { path } = row.dataset;
+    dnd.on = false; // 這一次要重畫
+    toggleExpand(path);
+    dnd.on = true;
+  }
+}
+
+function dndEnd() {
+  const d = dnd;
+  dnd = null;
+  if (!d?.on) return null;
+  clearInterval(d.timer);
+  d.ghost.remove();
+  document.body.classList.remove("dnd");
+  if (d.restore) document.body.classList.toggle(d.restore);
+  $("tree").querySelector(".drop")?.classList.remove("drop");
+  if (d.stale) renderTree();
+  // 放開後瀏覽器還會送出一次 click,不要當成點了資料夾或圖示
+  const stop = (e) => { e.stopPropagation(); e.preventDefault(); };
+  addEventListener("click", stop, { capture: true, once: true });
+  setTimeout(() => removeEventListener("click", stop, true), 0);
+  return d;
+}
+addEventListener("pointerup", (e) => {
+  if (!dnd || e.pointerId !== dnd.id) return;
+  if (dnd.on) dndTick();
+  const d = dndEnd();
+  if (d?.target != null) setTimeout(() => moveTogether(d.sel, d.target), 0); // 先讓 click 過去,再跳出確認
+});
+addEventListener("pointercancel", dndEnd);
+addEventListener("blur", dndEnd);
+addEventListener("keydown", (e) => {
+  if (!dnd?.on) return;
+  e.preventDefault();
+  e.stopPropagation(); // 拖曳時不要觸發刪除等快捷鍵
+  if (e.key === "Escape") dndEnd();
+}, true);
 
 // ---------- 帳號 ----------
 

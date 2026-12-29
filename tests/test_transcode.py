@@ -1,4 +1,5 @@
 import json
+import os
 import subprocess
 import tempfile
 import time
@@ -79,7 +80,8 @@ class TranscodeTest(unittest.TestCase):
         with self.assertRaises(Cancelled):
             transcode._exec(["sleep", "30"], 60, lambda: True)
         self.assertLess(time.monotonic() - t, 3)
-        with mock.patch.object(transcode, "_exec", side_effect=Cancelled), self.assertRaises(Cancelled):
+        with mock.patch.object(transcode, "_exec", side_effect=Cancelled), \
+                mock.patch.object(transcode, "_cuda_cache", return_value=None), self.assertRaises(Cancelled):
             transcode.video(src, self.base / "cache")
         self.assertEqual(list((self.base / "cache").rglob("*.fail")), [])
         self.assertIsNotNone(transcode.video(src, self.base / "cache"))
@@ -100,6 +102,29 @@ class TranscodeTest(unittest.TestCase):
         self.assertEqual(ow > oh, h > w)
         self.assertFalse(any("scale_cuda" in " ".join(c) for c in transcode._commands(transcode._probe(turned))))
         self.assertTrue(any("scale_cuda" in " ".join(c) for c in transcode._commands(transcode._probe(src))))
+
+    @unittest.skipUnless(Path("/proc/driver/nvidia/version").exists() and transcode.sandbox.available(), "需要 NVIDIA 顯卡和 bwrap")
+    def test_gpu_scaling_does_not_recompile_every_time(self):
+        cache = self.base / "cache"
+        src = self.make("g.avi", "-c:v", "mpeg4", "-an")
+        used, real = [], transcode._run
+
+        def spy(exe, args, *a, **k):
+            if exe == transcode.FFMPEG:
+                used.append("scale_cuda" in " ".join(args))
+            return real(exe, args, *a, **k)
+        with mock.patch.object(transcode, "_run", spy):
+            self.assertIsNotNone(transcode.video(src, cache))  # 還沒準備好,先在 CPU 縮小
+            self.assertEqual(used, [False])
+            end = time.monotonic() + 60
+            while not transcode._cuda_cache(cache) and time.monotonic() < end:
+                time.sleep(0.1)
+            os.utime(src, (1, 1))
+            t = time.monotonic()
+            self.assertIsNotNone(transcode.video(src, cache))
+            self.assertLess(time.monotonic() - t, 5)
+        self.assertEqual(used, [False, True])
+        self.assertEqual(list(cache.rglob(".ffmpeg-*")), [])
 
     def test_poster(self):
         src = self.make("d.avi", "-c:v", "mpeg4", "-an")

@@ -11,7 +11,7 @@ import shutil
 import sqlite3
 import threading
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path, PurePosixPath
 
 IMAGE_EXT = {
@@ -77,7 +77,7 @@ class Library:
         if not self.root.is_dir():
             raise SwipeError(f"根目錄不存在: {self.root}")
         self.trash_root = self.root / TRASH_DIR
-        self._lock = threading.RLock()
+        self._lock = self.lock = threading.RLock()
         self._db = sqlite3.connect(str(db_path), check_same_thread=False)
         self._db.execute(
             "CREATE TABLE IF NOT EXISTS decisions ("
@@ -88,7 +88,11 @@ class Library:
         # 刪除「已保留」的檔案時,記下原本保留的 seq,還原後才會回到已保留
         if "kept_seq" not in [c[1] for c in self._db.execute("PRAGMA table_info(decisions)")]:
             self._db.execute("ALTER TABLE decisions ADD COLUMN kept_seq INTEGER")
+        # 拖拉搬移的紀錄。檔案或整個資料夾從 src 搬到 dst,同一批共用一個 seq。
+        # decisions 裡的路徑會跟著改成新的,所以待處理、已保留的狀態不變
+        self._db.execute("CREATE TABLE IF NOT EXISTS moves (seq INTEGER NOT NULL, src TEXT NOT NULL, dst TEXT NOT NULL)")
         self._db.commit()
+        self._moved = 0  # 掃描到一半有東西搬走時,掃描結果是舊的,要重來
         self._paths: list[str] = []
         self._entries: dict[str, Entry] = {}
         # 壓縮檔只能在瀏覽模式打開來看,不參與保留、刪除和計數
@@ -154,6 +158,12 @@ class Library:
             self.scanning = False
 
     def _scan(self) -> int:
+        while (n := self._scan_once()) is None:
+            pass
+        return n
+
+    def _scan_once(self) -> int | None:
+        moved = self._moved
         entries: dict[str, Entry] = {}
         archives: dict[str, Entry] = {}
         for dirpath, dirnames, filenames in os.walk(self.root):
@@ -167,6 +177,8 @@ class Library:
                 if e:
                     (archives if e.kind == "archive" else entries)[rel] = e
         with self._lock:
+            if moved != self._moved:
+                return None
             self._entries = entries
             self._paths = sorted(entries)
             self._archives = archives
@@ -178,9 +190,11 @@ class Library:
         e = self._entry(rel, self.root / rel)
         if e is None:
             return
-        if rel not in self._entries:
-            bisect.insort(self._paths, rel)
-        self._entries[rel] = e
+        paths, entries = ((self._archive_paths, self._archives) if e.kind == "archive"
+                          else (self._paths, self._entries))
+        if rel not in entries:
+            bisect.insort(paths, rel)
+        entries[rel] = e
 
     # ---------- 查詢 ----------
 
@@ -256,6 +270,21 @@ class Library:
             return [{**e.as_dict(), "decision": decisions.get(e.path)}
                     for e in self._page(entries, after, limit, sort, key)]
 
+    def media(self, folder: str = "") -> list[Entry]:
+        """folder 底下所有還在原位的圖片和影片。"""
+        with self._lock:
+            return [self._entries[r] for r in self._in_folder(folder.strip("/"), self._paths) if self.present(r)]
+
+    def decision(self, rel: str) -> str | None:
+        with self._lock:
+            row = self._db.execute("SELECT decision FROM decisions WHERE path = ?", (rel,)).fetchone()
+            return row[0] if row else None
+
+    def present(self, rel: str) -> bool:
+        """掃描到而且沒有刪除或搬走。"""
+        with self._lock:
+            return rel in self._entries and self.decision(rel) not in (TRASH, MOVE)
+
     def stats(self) -> dict:
         with self._lock:
             row = self._db.execute(
@@ -277,8 +306,8 @@ class Library:
     # ---------- 決定 / 還原 ----------
 
     def _next_seq(self) -> int:
-        return self._db.execute("SELECT COALESCE(MAX(seq), 0) + 1 FROM decisions").fetchone()[0]
-
+        return self._db.execute("SELECT MAX((SELECT COALESCE(MAX(seq), 0) FROM decisions),"
+                                " (SELECT COALESCE(MAX(seq), 0) FROM moves)) + 1").fetchone()[0]
 
     def _folder(self, folder: str) -> str:
         """檢查搬移的目標資料夾,回傳正規化後的相對路徑。"""
@@ -319,7 +348,7 @@ class Library:
                 if folder == folder_of(rel):
                     raise SwipeError("已經在這個資料夾裡了")
                 name = PurePosixPath(rel).name
-                trash_rel = self._free_name(self.root, f"{folder}/{name}" if folder else name)
+                trash_rel = self._free_path(f"{folder}/{name}" if folder else name)
                 dst = self.root / trash_rel
                 dst.parent.mkdir(parents=True, exist_ok=True)
                 shutil.move(str(src), str(dst))
@@ -352,6 +381,212 @@ class Library:
             self._db.commit()
             self._decided.add(rel)
             return {"path": rel, "decision": TRASH, "trash_path": trash_rel, "pending": pending}
+
+    def trash_many(self, rels: list[str]) -> dict:
+        """一次移走很多檔案,不管有沒有處理過,也不限圖片和影片。同一批共用一個 seq,undo 會整批撤回。"""
+        with self._lock:
+            seq, now, done, failed = self._next_seq(), time.time(), set(), []
+            try:
+                for rel in rels:
+                    try:
+                        src = self._abs(rel)
+                        if src != self.root / rel or not src.is_file():
+                            raise SwipeError("不是一般檔案,或是符號連結")
+                        row = self._db.execute("SELECT decision, seq FROM decisions WHERE path = ?", (rel,)).fetchone()
+                        if row and row[0] != KEEP:
+                            raise SwipeError("同一個位置還有刪除或搬移的紀錄")
+                        size = src.stat().st_size
+                        trash_rel = self._move_to_trash(rel, src)
+                    except (OSError, SwipeError) as e:
+                        failed.append(f"{rel}: {e}")
+                        continue
+                    self._db.execute(
+                        "INSERT OR REPLACE INTO decisions (path, decision, trash_path, size, seq, at, kept_seq)"
+                        " VALUES (?, ?, ?, ?, ?, ?, ?)",
+                        (rel, TRASH, trash_rel, size, seq, now, row[1] if row else None))
+                    done.add(rel)
+                    if len(done) % 100 == 0:  # 中途當機時,最多只有一小批沒有記到
+                        self._db.commit()
+            finally:
+                self._db.commit()
+                self._decided |= done
+                for rel in done:
+                    self._entries.pop(rel, None)
+                    self._archives.pop(rel, None)
+                self._paths = sorted(self._entries)
+                self._archive_paths = sorted(self._archives)
+            return {"count": len(done), "failed": failed}
+
+    # ---------- 拖拉搬移 ----------
+
+    def _free_path(self, rel: str, is_dir: bool = False) -> str:
+        """在根目錄裡找一個能用的名字。已經有檔案,或還有刪除、搬移紀錄的位置都不能用,
+        不然垃圾桶裡的檔案會回不來。"""
+        stem, ext = (rel, "") if is_dir else os.path.splitext(rel)
+        cand, n = rel, 1
+
+        def recorded() -> bool:
+            if self._db.execute("SELECT 1 FROM decisions WHERE path = ?", (cand,)).fetchone():
+                return True
+            return is_dir and self._db.execute("SELECT 1 FROM decisions WHERE substr(path, 1, ?) = ?",
+                                               (len(cand) + 1, cand + "/")).fetchone() is not None
+        while os.path.lexists(self.root / cand) or recorded():
+            cand, n = f"{stem} ({n}){ext}", n + 1
+        return cand
+
+    def _rename_file(self, src: str, dst: str) -> None:
+        self._db.execute("UPDATE decisions SET path = ? WHERE path = ?", (dst, src))
+        self._db.execute("UPDATE decisions SET trash_path = ? WHERE trash_path = ? AND decision = ?", (dst, src, MOVE))
+        if src in self._decided:
+            self._decided.remove(src)
+            self._decided.add(dst)
+        if self._entries.pop(src, None):
+            self._paths.pop(bisect.bisect_left(self._paths, src))
+        self._add(dst)
+        self._moved += 1
+
+    def _rename_folder(self, src: str, dst: str) -> None:
+        """資料夾已經從 src 搬到 dst,把記憶體和資料庫裡的路徑一起改掉。"""
+        def new(p: str) -> str | None:
+            return dst + p[len(src):] if p.startswith(src + "/") else None
+        for col, where in (("path", ""), ("trash_path", f" WHERE decision = '{MOVE}'")):
+            rows = [(new(p), p) for (p,) in self._db.execute(f"SELECT {col} FROM decisions{where}") if new(p)]
+            self._db.executemany(f"UPDATE decisions SET {col} = ?{where or ' WHERE 1'} AND {col} = ?", rows)
+        self._decided = {new(p) or p for p in self._decided}
+        for name, paths in (("_entries", "_paths"), ("_archives", "_archive_paths")):
+            old = getattr(self, name)
+            entries = {}
+            for p, e in old.items():
+                q = new(p)
+                entries[q or p] = replace(e, path=q) if q else e
+            setattr(self, name, entries)
+            setattr(self, paths, sorted(entries))
+        self._moved += 1
+
+    def move_many(self, files: list[str], folders: list[str], target: str, settle: bool = False) -> dict:
+        """把圖片、影片和整個資料夾搬到 target。settle:搬走的檔案算處理完(整理模式),
+        標成保留;不然維持原本的狀態。資料夾裡的檔案一律維持原本的狀態。undo 會整批撤回。"""
+        with self._lock:
+            target = self._folder(target)
+            if (self.root / target).resolve() != self.root / target:
+                raise SwipeError("目標資料夾是符號連結")
+            folders = sorted(set(folders))
+            # 上層資料夾也有選到的,會跟著一起走
+            folders = [f for f in folders if not any(in_folder(f, g) for g in folders if g and g != f)]
+            files = [f for f in dict.fromkeys(files) if not any(in_folder(f, g) for g in folders if g)]
+            seq, moved, failed = self._next_seq(), {"files": [], "folders": []}, []
+            for kind, rel in [*(("folders", f) for f in folders), *(("files", f) for f in files)]:
+                try:
+                    dst = self._move_one(rel, target, seq, kind == "folders", settle)
+                    if dst:
+                        moved[kind].append([rel, dst])
+                except (OSError, SwipeError) as e:
+                    failed.append(f"{rel}: {e}")
+            return {**moved, "failed": failed}
+
+    def _move_one(self, rel: str, target: str, seq: int, is_dir: bool, settle: bool) -> str | None:
+        src = self._abs(rel)
+        if src != self.root / rel:
+            raise SwipeError("是符號連結")
+        if is_dir:
+            if not src.is_dir() or skipped(src.name):
+                raise SwipeError("找不到資料夾")
+            if target == rel or in_folder(target, rel):
+                raise SwipeError("不能搬到自己裡面")
+        elif not src.is_file() or not self.present(rel):
+            raise SwipeError("找不到圖片或影片")
+        if folder_of(rel) == target:
+            return None
+        dst = self._free_path(f"{target}/{src.name}" if target else src.name, is_dir)
+        (self.root / dst).parent.mkdir(parents=True, exist_ok=True)
+        if is_dir:
+            os.rename(src, self.root / dst)  # 只改路徑,不複製;不同磁碟區會失敗,不會搬到一半
+        else:
+            shutil.move(str(src), str(self.root / dst))
+        (self._rename_folder if is_dir else self._rename_file)(rel, dst)
+        self._db.execute("INSERT INTO moves VALUES (?, ?, ?)", (seq, rel, dst))
+        if settle and not is_dir and dst not in self._decided:
+            self._db.execute("INSERT INTO decisions (path, decision, size, seq, at) VALUES (?, ?, ?, ?, ?)",
+                             (dst, KEEP, self._entries[dst].size, seq, time.time()))
+            self._decided.add(dst)
+        self._db.commit()
+        return dst
+
+    def _undo_moves(self, seq: int) -> dict:
+        rows = self._db.execute("SELECT rowid, src, dst FROM moves WHERE seq = ? ORDER BY rowid DESC", (seq,)).fetchall()
+        back, failed = [], []
+        for rowid, src, dst in rows:
+            try:
+                a, b = self._abs(dst), self._abs(src)
+                if not a.exists():  # 永遠撤不回來了,留著紀錄會擋住更早的還原
+                    self._db.execute("DELETE FROM moves WHERE rowid = ?", (rowid,))
+                    self._db.commit()
+                    raise SwipeError(f"搬過去的檔案不見了: {dst}")
+                if os.path.lexists(b):
+                    raise SwipeError(f"原位置已經有檔案,沒有覆蓋: {src}")
+                b.parent.mkdir(parents=True, exist_ok=True)
+                is_dir = a.is_dir()
+                if is_dir:
+                    os.rename(a, b)
+                else:
+                    shutil.move(str(a), str(b))
+                if self._db.execute("DELETE FROM decisions WHERE path = ? AND seq = ? AND decision = ?",
+                                    (dst, seq, KEEP)).rowcount:  # 搬移時才標成保留的
+                    self._decided.discard(dst)
+                (self._rename_folder if is_dir else self._rename_file)(dst, src)
+                self._db.execute("DELETE FROM moves WHERE rowid = ?", (rowid,))
+                self._db.commit()
+                back.append([dst, src])
+            except (OSError, SwipeError) as e:
+                failed.append(str(e))
+        return {"undone": MOVE, "batch": len(back), "failed": failed, "moved": back}
+
+    def _folder_files(self, folder: str) -> tuple[str, list[str]]:
+        """folder 裡所有看得到的檔案,包含圖片、影片以外的。隱藏檔和系統檔不算。"""
+        folder = self._folder(folder)
+        p = self.root / folder
+        if not folder:
+            raise SwipeError("不能移除最上層的資料夾")
+        if not p.is_dir() or p.resolve() != p:
+            raise SwipeError(f"找不到資料夾: {folder}")
+        files = []
+        for dirpath, dirnames, filenames in os.walk(p):
+            dirnames[:] = sorted(d for d in dirnames if not skipped(d))
+            base = Path(dirpath).relative_to(self.root).as_posix()
+            files += [f"{base}/{n}" for n in sorted(filenames) if not skipped(n)]
+        return folder, files
+
+    def folder_info(self, folder: str) -> dict:
+        """移除資料夾之前,讓使用者知道裡面有什麼。"""
+        folder, files = self._folder_files(folder)
+        info = {"path": folder, "files": len(files), "image": 0, "video": 0, "archive": 0, "other": 0,
+                "kept": 0, "bytes": 0}
+        with self._lock:
+            kept = {r[0] for r in self._db.execute("SELECT path FROM decisions WHERE decision = ?", (KEEP,))}
+            for rel in files:
+                e = self._entries.get(rel) or self._archives.get(rel)
+                kind = media_kind(rel) or ("archive" if archive_kind(rel) else "other")
+                info[kind] += 1
+                info["kept"] += rel in kept
+                try:
+                    info["bytes"] += e.size if e else (self.root / rel).lstat().st_size
+                except OSError:
+                    pass
+        return info
+
+    def trash_folder(self, folder: str, expect: int) -> dict:
+        """整個資料夾(含子資料夾)移到垃圾桶。expect 是使用者確認時看到的檔案數。"""
+        with self._lock:
+            folder, files = self._folder_files(folder)
+            if len(files) != expect:
+                raise SwipeError("資料夾的內容已經改變，請再確認一次")
+            r = self.trash_many(files)
+            for dirpath, _, _ in os.walk(self.root / folder, topdown=False):
+                try:
+                    os.rmdir(dirpath)  # 只會移除空的資料夾
+                except OSError:
+                    pass
+            return {**r, "left": (self.root / folder).exists()}
 
     def _move_to_trash(self, rel: str, src: Path) -> str:
         trash_rel = self._free_name(self.trash_root, rel)
@@ -435,6 +670,9 @@ class Library:
     def undo(self) -> dict | None:
         """撤回最後一個決定(保留或刪除都算),回傳那個檔案;整批的會整批撤回。"""
         with self._lock:
+            seq = self._db.execute("SELECT MAX(seq) FROM moves").fetchone()[0]
+            if seq is not None and seq == self._next_seq() - 1:
+                return self._undo_moves(seq)
             rows = self._db.execute(
                 "SELECT path, decision, trash_path FROM decisions"
                 " WHERE seq = (SELECT MAX(seq) FROM decisions)"
@@ -463,7 +701,8 @@ class Library:
                 (TRASH,),
             ).fetchall()
             return [
-                {"path": p, "trash_path": t, "size": s, "at": at, "kind": media_kind(p)}
+                {"path": p, "trash_path": t, "size": s, "at": at,
+                 "kind": media_kind(p) or ("archive" if archive_kind(p) else None)}
                 for p, t, s, at in rows
             ]
 

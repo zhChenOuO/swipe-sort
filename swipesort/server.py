@@ -21,6 +21,7 @@ from .auth import ADMIN, SESSION_SECONDS, Auth, AuthError
 from .core import Library, SwipeError, media_kind
 from . import transcode
 from .archive import Archives, Passwords
+from .dupes import Finder
 from .jobs import Cancelled, Full, Gone, Queue
 from .preview import preview, ready
 
@@ -41,6 +42,7 @@ class App:
         self.passwords = Passwords(data_dir)
         self.archives = Archives(self.cache_dir, self.passwords)
         self.auth = auth
+        self.dupes = Finder(lib, data_dir)
         self.scanning = threading.Lock()
         env = lambda name, default: int(os.environ.get(name, default))
         self.queues = {
@@ -233,6 +235,10 @@ def make_handler(app: App):
                     return self._json(jobs)
                 if url.path == "/api/folders":
                     return self._json({"folders": app.lib.folders(), "stats": app.lib.stats()})
+                if url.path == "/api/folder-info":
+                    return self._json(app.lib.folder_info(q.get("path", "")))
+                if url.path == "/api/duplicates":
+                    return self._json(app.dupes.result(groups=q.get("groups") != "0"))
                 if url.path == "/api/queue":
                     limit = max(1, min(int(q.get("limit", 30)), 200))
                     return self._json({"items": app.lib.queue(
@@ -315,6 +321,23 @@ def make_handler(app: App):
                     return self._json(lib.decide(body.get("path", ""), body.get("decision", ""), body.get("target")))
                 if url.path == "/api/trash-item":
                     return self._json(lib.trash(body.get("path", "")))
+                if url.path == "/api/move":
+                    files, folders = body.get("files") or [], body.get("folders") or []
+                    if not all(isinstance(x, list) and all(isinstance(p, str) for p in x) for x in (files, folders)):
+                        return self._error("files 和 folders 必須是路徑清單")
+                    if not isinstance(body.get("target"), str):
+                        return self._error("需要 target")
+                    return self._json(lib.move_many(files, folders, body["target"], body.get("settle") is True))
+                if url.path == "/api/trash-folder":
+                    return self._json(lib.trash_folder(body.get("path", ""), body.get("files")))
+                if url.path == "/api/duplicates/start":
+                    app.dupes.start(body.get("folder", ""))
+                    return self._json({"ok": True})
+                if url.path == "/api/duplicates/stop":
+                    app.dupes.stop()
+                    return self._json({"ok": True})
+                if url.path == "/api/duplicates/trash":
+                    return self._json(app.dupes.remove(body.get("run"), body.get("ids")))
                 if url.path == "/api/decide-all":
                     return self._json(lib.decide_all(body.get("folder", ""), body.get("decision", "")))
                 if url.path == "/api/undo":

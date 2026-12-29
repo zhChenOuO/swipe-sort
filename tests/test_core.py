@@ -3,8 +3,9 @@ import os
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
-from swipesort.core import TRASH_DIR, Library, SwipeError
+from swipesort.core import KEEP, MOVE, TRASH, TRASH_DIR, Library, SwipeError
 
 
 class LibraryTest(unittest.TestCase):
@@ -260,6 +261,187 @@ class LibraryTest(unittest.TestCase):
         self.lib = Library(self.root, self.db)
         self.lib.trash("a.jpg")
         self.assertEqual(self.lib.undo()["decision"], "keep")
+
+
+
+class FolderTrashTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        base = Path(self.tmp.name).resolve()
+        self.root = base / "m"
+        self.names = ["d/a.jpg", "d/b.jpg", "d/z.zip", "d/z.part1.rar", "d/z.part2.rar", "d/note.txt", "d/in/c.mp4"]
+        for n in [*self.names, "keep.jpg", "dd/x.jpg"]:
+            (self.root / n).parent.mkdir(parents=True, exist_ok=True)
+            (self.root / n).write_bytes(n.encode())
+        self.lib = Library(self.root, base / "swipe.db")
+        self.addCleanup(lambda: self.lib._db.close())
+        self.lib.decide("d/b.jpg", KEEP)
+
+    def test_whole_folder_moves_and_comes_back(self):
+        before = (self.lib.folders(), self.lib.listing())
+        info = self.lib.folder_info("d")
+        self.assertEqual([info[k] for k in ("files", "image", "video", "archive", "other", "kept")], [7, 2, 1, 2, 2, 1])
+        with self.assertRaises(SwipeError):
+            self.lib.trash_folder("d", 6)
+        self.assertEqual(self.lib.trash_folder("d", 7), {"count": 7, "failed": [], "left": False})
+        self.assertFalse((self.root / "d").exists())
+        self.assertEqual([f["path"] for f in self.lib.folders()], ["", "dd"])
+        self.assertEqual([i["path"] for i in self.lib.listing()], ["dd/x.jpg", "keep.jpg"])
+        self.assertEqual(self.lib.stats()["trashed"], 7)
+        self.assertEqual({i["kind"] for i in self.lib.trash_items()}, {"image", "video", "archive", None})
+        self.assertEqual(self.lib.undo()["batch"], 7)
+        self.assertTrue(all((self.root / n).read_bytes() == n.encode() for n in self.names))
+        self.assertEqual((self.lib.folders(), self.lib.listing()), before)
+        self.assertEqual(self.lib.decision("d/b.jpg"), KEEP)
+
+    def test_restore_one_by_one_and_purge(self):
+        self.lib.trash_folder("d", 7)
+        self.lib.restore("d/z.zip")
+        self.assertIn("d/z.zip", [i["path"] for i in self.lib.listing()])
+        self.assertEqual(self.lib.purge()["deleted"], 6)
+        self.assertEqual([i["path"] for i in self.lib.listing("d")], ["d/z.zip"])
+
+    def test_hidden_files_stay_and_bad_folders_are_refused(self):
+        (self.root / "d/.hidden").write_bytes(b"1")
+        self.assertTrue(self.lib.trash_folder("d", 7)["left"])
+        self.assertTrue((self.root / "d/.hidden").exists())
+        (self.root / "link").symlink_to(self.root / "dd")
+        for bad in ("", "/", "..", "dd/..", ".swipe-trash", "nope", "link"):
+            with self.assertRaises(SwipeError):
+                self.lib.trash_folder(bad, 1)
+        self.assertTrue((self.root / "dd/x.jpg").exists())
+
+
+class MoveManyTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.base = Path(self.tmp.name).resolve()
+        self.root = self.base / "m"
+        for n in ["a/1.jpg", "a/2.jpg", "a/in/3.mp4", "a/n.txt", "a/z.zip", "a/.hid", "b/1.jpg", "v1.2/4.jpg", "a2/5.jpg"]:
+            (self.root / n).parent.mkdir(parents=True, exist_ok=True)
+            (self.root / n).write_bytes(n.encode())
+        self.lib = self.open()
+
+    def open(self):
+        lib = Library(self.root, self.base / "swipe.db")
+        self.addCleanup(lib._db.close)
+        return lib
+
+    def snap(self, lib=None):
+        lib = lib or self.lib
+        return (lib.folders(), lib.listing(), lib.queue(), lib.stats()["kept"],
+                sorted(p.relative_to(self.root).as_posix() for p in self.root.rglob("*") if ".swipe-trash" not in p.parts),
+                [(i["path"], i["size"]) for i in lib.trash_items()])
+
+    def same_after_restart(self):
+        self.lib.scan()  # 刪除的檔案,掃描之後才會從總數扣掉
+        a, b = self.snap(), self.snap(self.open())
+        self.assertEqual(a, b)
+
+    def test_files_keep_their_state_and_undo_as_one(self):
+        self.lib.decide("a/2.jpg", KEEP)
+        before = self.snap()
+        r = self.lib.move_many(["a/1.jpg", "a/2.jpg", "b/1.jpg", "nope.jpg", "a/z.zip"], [], "b")
+        self.assertEqual(r["files"], [["a/1.jpg", "b/1 (1).jpg"], ["a/2.jpg", "b/2.jpg"]])
+        self.assertEqual(len(r["failed"]), 2)
+        self.assertEqual((self.root / "b/1.jpg").read_bytes(), b"b/1.jpg")
+        self.assertEqual(self.lib.decision("b/2.jpg"), KEEP)
+        self.assertEqual([i["path"] for i in self.lib.queue("b")], ["b/1 (1).jpg", "b/1.jpg"])
+        self.same_after_restart()
+        self.assertEqual(self.lib.undo()["batch"], 2)
+        self.assertEqual(self.snap(), before)
+        self.assertEqual(self.lib.undo()["path"], "a/2.jpg")
+        self.assertIsNone(self.lib.undo())
+
+    def test_settle_marks_kept_and_undo_unmarks(self):
+        before = self.snap()
+        self.lib.move_many(["a/1.jpg", "a/2.jpg"], [], "b", settle=True)
+        self.assertEqual([i["path"] for i in self.lib.queue("b")], ["b/1.jpg"])
+        self.same_after_restart()
+        self.assertEqual(self.lib.undo()["undone"], "move")
+        self.assertEqual(self.snap(), before)
+
+    def test_folder_moves_whole_with_all_state(self):
+        self.lib.decide("a/1.jpg", KEEP)
+        self.lib.decide("a/2.jpg", TRASH)
+        self.lib.decide("v1.2/4.jpg", MOVE, "a/in")
+        before = self.snap()
+        r = self.lib.move_many(["a/in/3.mp4"], ["a", "a/in"], "b")
+        self.assertEqual((r["folders"], r["files"], r["failed"]), ([["a", "b/a"]], [], []))
+        self.assertTrue((self.root / "b/a/.hid").exists() and (self.root / "b/a/n.txt").exists())
+        self.assertTrue((self.root / "a2/5.jpg").exists())
+        self.assertEqual(self.lib.decision("b/a/1.jpg"), KEEP)
+        self.assertEqual([i["path"] for i in self.lib.queue("b/a")], ["b/a/in/3.mp4"])
+        self.same_after_restart()
+        self.lib.restore("b/a/2.jpg")  # 垃圾桶裡的檔案回到資料夾的新位置
+        self.assertTrue((self.root / "b/a/2.jpg").exists())
+        self.lib.decide("b/a/2.jpg", TRASH)
+        self.lib.undo()
+        self.lib.undo()
+        self.assertTrue((self.root / "a/2.jpg").exists())
+        self.assertEqual(self.lib.undo()["path"], "v1.2/4.jpg")
+        self.assertEqual(self.lib.undo()["path"], "a/1.jpg")
+        self.assertIsNone(self.lib.undo())
+        self.assertEqual(before[3], 1)
+
+    def test_back_and_forth_keeps_names(self):
+        before = self.snap()
+        for _ in range(2):
+            self.lib.move_many(["a/2.jpg"], ["v1.2"], "b")
+            self.assertEqual(self.lib.move_many(["b/2.jpg"], [], "a")["files"][0][1], "a/2.jpg")
+            self.assertEqual(self.lib.move_many([], ["b/v1.2"], "")["folders"][0][1], "v1.2")
+        self.assertEqual(self.snap(), before)
+        self.same_after_restart()
+        while self.lib.undo():
+            pass
+        self.assertEqual(self.snap(), before)
+
+    def test_same_name_folder_and_trashed_name(self):
+        (self.root / "b/v1.2").mkdir()
+        self.assertEqual(self.lib.move_many([], ["v1.2"], "b")["folders"][0][1], "b/v1.2 (1)")
+        self.lib.decide("b/1.jpg", TRASH)
+        self.assertEqual(self.lib.move_many(["a/1.jpg"], [], "b")["files"][0][1], "b/1 (1).jpg")
+        self.lib.restore("b/1.jpg")
+        self.assertEqual((self.root / "b/1.jpg").read_bytes(), b"b/1.jpg")
+
+    def test_refused(self):
+        (self.root / "link").symlink_to(self.root / "b")
+        before = self.snap()
+        for folder in ("a", "", "..", ".swipe-trash", "nope", "link", "/a"):
+            r = self.lib.move_many([], [folder], "a/in")
+            self.assertEqual((r["folders"], len(r["failed"])), ([], 1), folder)
+        for target in ("..", ".swipe-trash", "link", "a/1.jpg"):
+            with self.assertRaises(SwipeError):
+                self.lib.move_many(["a/2.jpg"], [], target)
+        self.assertEqual(self.lib.move_many(["a/1.jpg"], ["a/in"], "a"), {"files": [], "folders": [], "failed": []})
+        self.assertEqual(self.snap(), before)
+        self.assertIsNone(self.lib.undo())
+
+    def test_undo_does_not_overwrite_or_get_stuck(self):
+        self.lib.decide("a/2.jpg", KEEP)
+        self.lib.move_many(["a/1.jpg"], [], "b")
+        (self.root / "a/1.jpg").write_bytes(b"new")
+        self.assertEqual(self.lib.undo()["batch"], 0)
+        self.assertEqual((self.root / "a/1.jpg").read_bytes(), b"new")
+        (self.root / "b/1 (1).jpg").unlink()
+        self.assertEqual(len(self.lib.undo()["failed"]), 1)
+        self.assertEqual(self.lib.undo()["path"], "a/2.jpg")
+
+    def test_scan_restarts_when_something_moved(self):
+        walk, calls = os.walk, []
+
+        def slow(top, *a, **k):
+            out = list(walk(top, *a, **k))
+            if not calls:
+                calls.append(1)
+                self.lib.move_many([], ["a"], "b")
+            return out
+        with mock.patch("swipesort.core.os.walk", slow):
+            self.lib.scan()
+        self.assertIn("b/a/1.jpg", [i["path"] for i in self.lib.listing()])
+        self.assertNotIn("a/1.jpg", [i["path"] for i in self.lib.listing()])
 
 
 if __name__ == "__main__":

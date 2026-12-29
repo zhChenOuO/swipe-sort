@@ -129,6 +129,41 @@ class ServerTest(unittest.TestCase):
             self.assertTrue(stopped.wait(3))
         self.assertEqual(started, ["a.avi"])
 
+    def test_duplicates_and_folder(self):
+        for n in ("sub/x2.gif", "sub/x3.gif"):
+            (self.lib.root / n).write_bytes(b"GIF89a")
+        self.lib.scan()
+        self.get_json("/api/duplicates/start", {"folder": ""})
+        for _ in range(200):
+            r = self.get_json("/api/duplicates")
+            if not r["running"]:
+                break
+            time.sleep(0.02)
+        self.assertEqual([len(g) for g in r["groups"]], [3])
+        out = self.get_json("/api/duplicates/trash", {"run": r["run"], "ids": [i["id"] for i in r["groups"][0][1:]]})
+        self.assertEqual(out["count"], 2)
+        info = self.get_json("/api/folder-info?path=sub")
+        self.assertEqual(self.get_json("/api/trash-folder", {"path": "sub", "files": info["files"]})["failed"], [])
+        self.assertFalse((self.lib.root / "sub").exists())
+        self.cookie = None
+        for path, body in (("/api/duplicates", None), ("/api/folder-info?path=sub", None),
+                           ("/api/duplicates/trash", {}), ("/api/trash-folder", {}), ("/api/move", {})):
+            with self.assertRaises(urllib.error.HTTPError) as e:
+                self.req(path, body)
+            self.assertEqual(e.exception.code, 401)
+
+    def test_move_many(self):
+        out = self.get_json("/api/move", {"files": ["sub/v.mp4"], "target": "new"})
+        self.assertEqual((out["files"], out["failed"]), ([["sub/v.mp4", "new/v.mp4"]], []))
+        self.assertIn("new/v.mp4", [i["path"] for i in self.get_json("/api/queue")["items"]])
+        out = self.get_json("/api/move", {"folders": ["new"], "target": "sub"})
+        self.assertEqual(out["folders"], [["new", "sub/new"]])
+        self.assertEqual(self.get_json("/api/undo", {})["item"]["moved"], [["sub/new", "new"]])
+        self.assertEqual(self.get_json("/api/undo", {})["item"]["batch"], 1)
+        self.assert_status(400, "/api/move", {"files": "sub/v.mp4", "target": ""})
+        self.assert_status(400, "/api/move", {"files": [1], "target": ""})
+        self.assert_status(400, "/api/move", {"files": ["sub/v.mp4"]})
+
     def test_range(self):
         with self.req("/api/file?path=sub/v.mp4", headers={"Range": "bytes=10-19"}) as r:
             self.assertEqual(r.status, 206)

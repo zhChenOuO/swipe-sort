@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import shutil
 import subprocess
 import tempfile
 import threading
@@ -60,8 +61,45 @@ def _exec(cmd: list[str], timeout: int, cancelled=_never) -> subprocess.Complete
                     raise
 
 
+_cuda_lock = threading.Lock()
+_cuda_busy: set[Path] = set()  # 正在準備,或準備失敗不用再試的
+
+
+def _cuda_cache(cache_dir: Path) -> Path | None:
+    """在 GPU 縮小畫面的程式第一次用要編譯 8 秒。先在背景編好放著,每次轉檔複製一份進沙箱。
+    還沒準備好時回傳 None,這時改在 CPU 縮小。"""
+    try:
+        version = Path("/proc/driver/nvidia/version").read_bytes()  # 換驅動程式或 ffmpeg 就要重新編譯
+        version += str(os.stat(FFMPEG).st_mtime_ns).encode()
+    except OSError:
+        return None
+    ready = cache_dir / "cuda" / hashlib.sha1(version).hexdigest()
+    if ready.is_dir():
+        return ready
+    with _cuda_lock:
+        if ready not in _cuda_busy:
+            _cuda_busy.add(ready)
+            threading.Thread(target=_build_cuda_cache, args=(ready,), daemon=True).start()
+    return None
+
+
+def _build_cuda_cache(ready: Path) -> None:
+    try:
+        ready.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=ready.parent, prefix=".new-") as d:
+            made = Path(d) / "c"
+            made.mkdir()
+            r = _exec(sandbox.wrap([("--bind", str(made), "/cuda"), ("--setenv", "CUDA_CACHE_PATH", "/cuda")], gpu=True)
+                      + [FFMPEG, "-v", "error", "-f", "lavfi", "-i", "testsrc2=s=640x480:d=0.1", "-vf",
+                         "format=yuv420p,hwupload_cuda,scale_cuda=-2:240:format=yuv420p", "-f", "null", "-"], 120)
+            if r.returncode == 0 and any(made.rglob("*.bin")):
+                made.rename(ready)
+    except (OSError, subprocess.TimeoutExpired):
+        pass  # 準備不了就一直在 CPU 縮小
+
+
 def _run(exe: str, args: list[str], src: Path, timeout: int, out: Path | None = None,
-         gpu: bool = False, cancelled=_never) -> subprocess.CompletedProcess:
+         gpu: bool = False, cancelled=_never, cuda: Path | None = None) -> subprocess.CompletedProcess:
     """args 裡的 {in} 和 {out} 會換成檔案路徑。在沙箱裡只讀得到 src,只寫得到一個暫存資料夾。"""
     def fill(source: str, target: str) -> list[str]:
         return [{"{in}": source, "{out}": target}.get(a, a) for a in args]
@@ -74,6 +112,9 @@ def _run(exe: str, args: list[str], src: Path, timeout: int, out: Path | None = 
         return _exec(sandbox.limits(fsize=0) + sandbox.wrap(binds) + [exe, *fill(inside, "")], timeout, cancelled)
     with tempfile.TemporaryDirectory(dir=out.parent, prefix=".ffmpeg-") as d:
         binds.append(("--bind", d, "/out"))
+        if cuda:
+            shutil.copytree(cuda, Path(d) / "cuda")
+            binds.append(("--setenv", "CUDA_CACHE_PATH", "/out/cuda"))
         r = _exec(sandbox.limits(fsize=MAX_OUTPUT) + sandbox.wrap(binds, gpu)
                   + [exe, *fill(inside, f"/out/{out.name}")], timeout, cancelled)
         made = Path(d) / out.name
@@ -99,7 +140,7 @@ def _probe(src: Path) -> dict:
     return info
 
 
-def _commands(info: dict) -> list[list[str]]:
+def _commands(info: dict, gpu_scale: bool = True) -> list[list[str]]:
     v = info.get("video", {})
     a = info.get("audio", {})
     head = ["-hide_banner", "-loglevel", "error", "-y"]
@@ -121,7 +162,7 @@ def _commands(info: dict) -> list[list[str]]:
     nvenc = ["-c:v", "h264_nvenc", "-preset", "p4", "-cq", "28", "-b:v", "0"]
     # NVIDIA 顯卡:解碼、縮小、編碼都在 GPU,畫面不用搬到 CPU 再搬回來
     # 要旋轉的不能這樣做:FFmpeg 不會報錯,但是畫面會是橫的
-    if not any(d.get("rotation") for d in v.get("side_data_list", [])):
+    if gpu_scale and not any(d.get("rotation") for d in v.get("side_data_list", [])):
         cmds.append(head + ["-hwaccel", "cuda", "-hwaccel_output_format", "cuda"] + base
                     + ["-vf", f"scale_cuda={size}:format=yuv420p"] + nvenc + audio + tail)
     # GPU 不能解碼這個格式時,上一行會失敗,改在 CPU 縮小;沒有 GPU 就用最後一行
@@ -157,9 +198,12 @@ def video(src: Path, cache_dir: Path, cancelled=_never) -> Path | None:
         out.parent.mkdir(parents=True, exist_ok=True)
         tmp = out.with_suffix(".part.mp4")
         err = b""
-        for cmd in _commands(_probe(src)):
+        sandboxed = sandbox.usable(FFMPEG)
+        cuda = _cuda_cache(cache_dir) if sandboxed else None  # 不在沙箱裡時,驅動程式自己會快取
+        for cmd in _commands(_probe(src), not sandboxed or cuda is not None):
             try:
-                r = _run(FFMPEG, cmd, src, 1800, tmp, "cuda" in cmd, cancelled)
+                r = _run(FFMPEG, cmd, src, 1800, tmp, "cuda" in cmd, cancelled,
+                         cuda if "-hwaccel_output_format" in cmd else None)
             except (OSError, subprocess.TimeoutExpired) as e:
                 err = str(e).encode()
                 continue
