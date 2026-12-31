@@ -97,9 +97,13 @@ class Library:
         # 拖拉搬移的紀錄。檔案或整個資料夾從 src 搬到 dst,同一批共用一個 seq。
         # decisions 裡的路徑會跟著改成新的,所以待處理、已保留的狀態不變
         self._db.execute("CREATE TABLE IF NOT EXISTS moves (seq INTEGER NOT NULL, src TEXT NOT NULL, dst TEXT NOT NULL)")
+        # 上次掃描看到的檔案,用來認出在外部搬走的檔案。已保留的檔案不見時,紀錄會留著等它出現
+        self._db.execute("CREATE TABLE IF NOT EXISTS seen (path TEXT PRIMARY KEY, size INTEGER NOT NULL, mtime REAL NOT NULL)")
         self._db.commit()
         self._bulk_seq: int | None = None  # 正在分批刪除的那一批
-        self._moved = 0  # 掃描到一半有東西搬走時,掃描結果是舊的,要重來
+        self._moved = 0  # 掃描到一半有東西搬走或還原時,掃描結果是舊的,要重來
+        self.rev = 0  # 掃描發現檔案有變更時會變大,網頁用它判斷要不要更新
+        self.followed = 0  # 上次掃描認出幾個在外部搬走的檔案
         self._paths: list[str] = []
         self._entries: dict[str, Entry] = {}
         # 壓縮檔只能在瀏覽模式打開來看,不參與保留、刪除和計數
@@ -147,45 +151,67 @@ class Library:
 
     # ---------- 掃描 ----------
 
-    def _entry(self, rel: str, p: Path) -> Entry | None:
+    def _entry(self, rel: str, p: Path, strict: bool = False) -> Entry | None:
         kind = media_kind(p.name) or ("archive" if archive_kind(p.name) else None)
         if kind is None:
             return None
         try:
             st = p.stat()
-        except OSError:
+        except OSError as e:
+            if strict:
+                self._check_gone(e)
             return None
         return Entry(rel, kind, st.st_size, st.st_mtime)
 
-    def scan(self) -> int:
-        self.scanning = True
+    @staticmethod
+    def _check_gone(e: OSError) -> None:
+        """掃描時檔案剛好不見或沒有權限可以略過。其他錯誤(例如 NAS 斷線)要停下來,
+        不然會把整個清單當成不見了。"""
+        if not isinstance(e, (FileNotFoundError, NotADirectoryError, PermissionError)):
+            raise SwipeError(f"掃描中斷,保留原本的清單: {e}")
+
+    def scan(self, retry: bool = True) -> int | None:
+        """重新掃描,回傳檔案數。掃描到一半有東西搬走時要重來;retry=False 就放棄這一次,回傳 None。"""
+        self.scanning = not self.scanned_at  # 已經有清單可以看時,不用讓網頁等
         try:
-            return self._scan()
+            while (n := self._scan_once()) is None and retry:
+                pass
+            return n
         finally:
             self.scanning = False
 
-    def _scan(self) -> int:
-        while (n := self._scan_once()) is None:
-            pass
-        return n
-
     def _scan_once(self) -> int | None:
         moved = self._moved
+        with self._lock:
+            old = {p: (size, mtime) for p, size, mtime in self._db.execute("SELECT * FROM seen")}
+        try:
+            empty = not os.listdir(self.root)
+        except OSError as e:
+            raise SwipeError(f"讀不到根目錄,保留原本的清單: {e}") from e
+        if empty and old:
+            raise SwipeError("根目錄是空的,可能沒有掛載,保留原本的清單")
         entries: dict[str, Entry] = {}
         archives: dict[str, Entry] = {}
-        for dirpath, dirnames, filenames in os.walk(self.root):
+        for dirpath, dirnames, filenames in os.walk(self.root, onerror=self._check_gone):
             dirnames[:] = sorted(d for d in dirnames if not skipped(d))
             reldir = os.path.relpath(dirpath, self.root)
             for name in filenames:
                 if skipped(name):
                     continue
                 rel = name if reldir == "." else f"{reldir}/{name}".replace(os.sep, "/")
-                e = self._entry(rel, Path(dirpath) / name)
+                e = self._entry(rel, Path(dirpath) / name, strict=True)
                 if e:
                     (archives if e.kind == "archive" else entries)[rel] = e
+        self._drop_moved_away(old, entries)
         with self._lock:
             if moved != self._moved:
                 return None
+            self.followed = self._follow(old, entries)
+            hidden = {p for p, d in self._db.execute("SELECT path, decision FROM decisions") if d in (TRASH, MOVE)}
+            before = {p: e for p, e in self._entries.items() if p not in hidden}
+            if (not self.rev or archives != self._archives
+                    or before != {p: e for p, e in entries.items() if p not in hidden}):
+                self.rev = max(self.rev + 1, time.time_ns() // 1_000_000)  # 用時間,重新啟動後才不會重複
             self._entries = entries
             self._paths = sorted(entries)
             self._archives = archives
@@ -193,7 +219,58 @@ class Library:
             self.scanned_at = time.time()
         return len(entries)
 
+    def _drop_moved_away(self, old: dict[str, tuple], entries: dict[str, Entry]) -> None:
+        """檔案在掃描途中搬走時,新舊兩個位置可能都掃到。再看一次舊的位置還在不在。"""
+        at: dict[tuple, list[str]] = {}
+        for p, e in entries.items():
+            if old.get(p) == (e.size, e.mtime):
+                at.setdefault(self._sig(p, e.size, e.mtime), []).append(p)
+        for p, e in list(entries.items()):
+            if old and p not in old:
+                for q in at.get(self._sig(p, e.size, e.mtime), ()):
+                    if q in entries and self._entry(q, self.root / q, strict=True) is None:
+                        del entries[q]
+
+    @staticmethod
+    def _sig(path: str, size: int, mtime: float) -> tuple:
+        return PurePosixPath(path).name, size, mtime
+
+    def _follow(self, old: dict[str, tuple], entries: dict[str, Entry]) -> int:
+        """認出在外部搬走的檔案,把決定轉到新路徑,並記下這次看到的檔案。
+        檔名、大小、修改時間都相同,而且不見的和新出現的都只有一個,才算同一個檔案。"""
+        now = {p: (e.size, e.mtime) for p, e in entries.items()}
+        rows = self._db.execute("SELECT path, decision, trash_path FROM decisions").fetchall()
+        dests = {t for _, d, t in rows if d == MOVE}
+        held = ({p for p, d, _ in rows if d == KEEP} | dests) - {p for p, d, _ in rows if d != KEEP}
+        gone: dict[tuple, list[str]] = {}
+        fresh: dict[tuple, list[str]] = {}
+        for a, b, out in ((old, now, gone), (now, old, fresh)):
+            for p, s in a.items():
+                if b.get(p) != s:
+                    out.setdefault(self._sig(p, *s), []).append(p)
+        pairs = {g[0]: fresh[k][0] for k, g in gone.items()
+                 if len(g) == 1 and g[0] in held and len(fresh.get(k, ())) == 1}
+        # 新位置已經有別的決定時不能蓋掉,除非那個決定也要跟著搬走
+        while bad := [g for g, f in pairs.items() if f in self._decided and f not in pairs]:
+            for g in bad:
+                del pairs[g]
+        # 可能有 A→B、B→C 這種連續的,先加上 / 避免撞到還沒改的路徑
+        self._db.executemany("UPDATE decisions SET path = '/' || ? WHERE path = ? AND decision = ?",
+                             [(f, g, KEEP) for g, f in pairs.items()])
+        self._db.executemany("UPDATE decisions SET trash_path = '/' || ? WHERE trash_path = ? AND decision = ?",
+                             [(f, g, MOVE) for g, f in pairs.items() if g in dests])
+        self._db.execute("UPDATE decisions SET path = substr(path, 2) WHERE substr(path, 1, 1) = '/'")
+        self._db.execute("UPDATE decisions SET trash_path = substr(trash_path, 2) WHERE substr(trash_path, 1, 1) = '/'")
+        self._decided = (self._decided - pairs.keys()) | set(pairs.values())
+        self._db.executemany("DELETE FROM seen WHERE path = ?",
+                             [(p,) for p in old if p not in now and (p in pairs or p not in held)])
+        self._db.executemany("INSERT OR REPLACE INTO seen VALUES (?, ?, ?)",
+                             [(p, *s) for p, s in now.items() if old.get(p) != s])
+        self._db.commit()
+        return len(pairs)
+
     def _add(self, rel: str) -> None:
+        self._moved += 1
         e = self._entry(rel, self.root / rel)
         if e is None:
             return
@@ -308,6 +385,7 @@ class Library:
                 "trash_bytes": row[1],
                 "scanned_at": self.scanned_at,
                 "scanning": self.scanning,
+                "rev": self.rev,
             }
 
     # ---------- 決定 / 還原 ----------
@@ -495,6 +573,7 @@ class Library:
 
     def _forget(self, gone: set[str]) -> None:
         """檔案已經不在原位,從清單拿掉。"""
+        self._moved += 1
         for name, paths in (("_entries", "_paths"), ("_archives", "_archive_paths")):
             entries = getattr(self, name)
             if any([entries.pop(rel, None) for rel in gone]):
@@ -520,13 +599,13 @@ class Library:
     def _rename_file(self, src: str, dst: str) -> None:
         self._db.execute("UPDATE decisions SET path = ? WHERE path = ?", (dst, src))
         self._db.execute("UPDATE decisions SET trash_path = ? WHERE trash_path = ? AND decision = ?", (dst, src, MOVE))
+        self._db.execute("UPDATE OR REPLACE seen SET path = ? WHERE path = ?", (dst, src))
         if src in self._decided:
             self._decided.remove(src)
             self._decided.add(dst)
         if self._entries.pop(src, None):
             self._paths.pop(bisect.bisect_left(self._paths, src))
         self._add(dst)
-        self._moved += 1
 
     def _rename_folder(self, src: str, dst: str) -> None:
         """資料夾已經從 src 搬到 dst,把記憶體和資料庫裡的路徑一起改掉。"""
@@ -535,6 +614,8 @@ class Library:
         for col, where in (("path", ""), ("trash_path", f" WHERE decision = '{MOVE}'")):
             rows = [(new(p), p) for (p,) in self._db.execute(f"SELECT {col} FROM decisions{where}") if new(p)]
             self._db.executemany(f"UPDATE decisions SET {col} = ?{where or ' WHERE 1'} AND {col} = ?", rows)
+        self._db.executemany("UPDATE OR REPLACE seen SET path = ? WHERE path = ?",
+                             [(new(p), p) for (p,) in self._db.execute("SELECT path FROM seen").fetchall() if new(p)])
         self._decided = {new(p) or p for p in self._decided}
         for name, paths in (("_entries", "_paths"), ("_archives", "_archive_paths")):
             old = getattr(self, name)

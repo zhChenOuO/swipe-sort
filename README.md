@@ -98,6 +98,7 @@ swipe-sort: 密碼只會顯示這一次,登入後請更改
 | `SWIPE_TRANSCODE_QUEUE` | | `5` | 最多幾支影片排隊等轉檔，超過時丟掉最舊的 |
 | `SWIPE_PREVIEW_JOBS` | | `4` | 同時產生幾張預覽圖 |
 | `SWIPE_PREVIEW_QUEUE` | | `100` | 最多幾張預覽圖排隊 |
+| `SWIPE_SCAN_MINUTES` | | `5` | 網頁開著時，每隔幾分鐘自動重新掃描。設成 `0` 就只在啟動時和按 ⟳ 時掃描 |
 | `SWIPE_LOG` | | （空） | 設定任意值就會印出每個 HTTP 請求 |
 
 ## 帳號
@@ -221,7 +222,9 @@ sqlite3 data/swipe.db "SELECT path, decision, datetime(at, 'unixepoch', 'localti
 
 - **連線本身沒有加密。** 要開放到外網的話，請在前面加一層 HTTPS 反向代理，並傳送 `X-Forwarded-Proto: https`，登入 cookie 才會加上 `Secure`。或者只監聽 `127.0.0.1` 再搭配 SSH 隧道
 - 隨機密碼會留在日誌裡，第一次登入後請更改
-- 決定是用相對路徑記錄的。如果在外部把檔案改名或搬走，按 ⟳ 重新掃描後，會被當成新檔案
+- 網頁開著時，每 5 分鐘自動重新掃描一次（`SWIPE_SCAN_MINUTES`）。沒有人開著網頁時不會掃描，下次打開網頁時才會掃描。按 ⟳ 可以立刻掃描
+- 在外部搬走檔案，或把資料夾改名時，「保留」的決定會跟著檔案走。掃描時用檔名、大小和修改時間比對，舊位置不見的和新位置出現的都剛好只有一個，才算同一個檔案。檔案本身改名、修改時間改變，或同時搬走好幾個相同的檔案時認不出來，會當成新檔案
+- 掃描時如果 NAS 斷線，或根目錄是空的，會保留原本的清單
 - 如果手機或電腦有自動備份到 NAS 的資料夾，在這些資料夾裡刪除或搬移檔案，備份程式可能會重新上傳
 - 搬到新建的資料夾後再還原，那個空資料夾會留著，不會自動刪除
 
@@ -254,7 +257,8 @@ sqlite3 data/swipe.db "SELECT path, decision, datetime(at, 'unixepoch', 'localti
 | POST | `/api/restore` | `{path}` 或 `{all: true}` |
 | POST | `/api/purge` | `{confirm: "DELETE"}`，永久刪除垃圾桶，在背景執行，回傳進度 |
 | POST | `/api/reset-kept` | `{folder}`，把「保留」清掉，讓這些檔案重新出現 |
-| POST | `/api/rescan` | 重新掃描資料夾 |
+| POST | `/api/rescan` | 重新掃描資料夾。`followed` 是認出幾個在外部搬走的檔案 |
+| GET | `/api/changes` | `rev` 改變表示掃描發現檔案有變更。離上次掃描夠久時，會在背景重新掃描 |
 
 ## 開發
 

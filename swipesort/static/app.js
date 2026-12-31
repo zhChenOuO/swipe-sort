@@ -124,10 +124,14 @@ function toast(msg) {
 
 // ---------- 資料夾與計數 ----------
 
+let rev = null; // 畫面上的清單是哪一次掃描的
+let firstScan = false;
 async function loadFolders() {
   const { folders, stats } = await api("/api/folders");
   state.folders = folders;
   state.stats = stats;
+  if (rev === null || firstScan) rev = stats.rev;
+  firstScan = stats.scanning;
   if (!folders.some((f) => f.path === state.folder) && !stats.scanning) state.folder = "";
   for (let p = parentOf(state.folder); p; p = parentOf(p)) state.expanded.add(p);
   const alive = new Set(folders.map((f) => f.path));
@@ -139,6 +143,35 @@ async function loadFolders() {
     setTimeout(() => loadFolders().then(reload).catch(() => {}), 2000);
   }
 }
+
+// 別的裝置在 NAS 上搬走或新增檔案時,更新畫面。伺服器收到詢問才會重新掃描,
+// 所以沒有人開著網頁時不會讀 NAS
+let changesTimer;
+async function checkChanges() {
+  clearTimeout(changesTimer);
+  if (document.hidden) return; // 回到這個分頁時會再檢查
+  let wait = 60000;
+  try {
+    const r = await api("/api/changes");
+    if (r.scanning) wait = 3000;
+    if (r.rev && r.rev !== rev && !bulk && !state.busy && !dnd) {
+      const seen = state.folder;
+      await loadFolders();
+      rev = r.rev;
+      // 正在看的資料夾不見了,一定要換;不然只有停在清單最上面、沒有選取時才更新,免得打斷操作
+      const l = list();
+      const idle = !l.items.length || (gridding() && !$("browse-grid").scrollTop && !l.index && !picking && !selection());
+      if (seen !== state.folder || (idle && !state.browse?.arc && !document.querySelector("dialog[open]"))) reload();
+      else {
+        $("rescan-btn").classList.add("new");
+        toast("資料夾裡的檔案有變更，按 ⟳ 更新清單");
+      }
+    }
+  } catch { /* 連線斷了,下次再試 */ }
+  clearTimeout(changesTimer);
+  changesTimer = setTimeout(checkChanges, wait);
+}
+document.addEventListener("visibilitychange", checkChanges);
 
 let foldersTimer;
 function refreshFoldersSoon() {
@@ -855,6 +888,7 @@ function browseRestored(item) {
 }
 
 function reload() {
+  $("rescan-btn").classList.remove("new");
   dropGrid();
   rendered = null;
   stage.querySelectorAll(".card").forEach(discard);
@@ -1648,7 +1682,8 @@ $("rescan-btn").onclick = async () => {
   toast("掃描中…");
   try {
     const r = await api("/api/rescan", {});
-    toast(`掃描完成，共 ${r.total} 個檔案`);
+    toast(`掃描完成，共 ${r.total} 個檔案${r.followed ? `，認出 ${r.followed} 個搬走的檔案` : ""}`);
+    rev = r.rev;
     await loadFolders();
     await reload();
   } catch (e) { toast(e.message); }
@@ -2110,4 +2145,5 @@ document.addEventListener("gesturestart", (e) => e.preventDefault());
 applyView();
 setModeLabel();
 loadFolders().then(reload).catch((e) => toast(`連不上伺服器：${e.message}`))
-  .then(() => api("/api/bulk")).then((t) => { if (t.running) runBulk(t, false); }).catch(() => {}); // 重新整理後接著顯示進度
+  .then(() => api("/api/bulk")).then((t) => { if (t.running) runBulk(t, false); }).catch(() => {}) // 重新整理後接著顯示進度
+  .then(checkChanges);

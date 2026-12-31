@@ -11,6 +11,7 @@ import select
 import socket
 import sys
 import threading
+import time
 from http import HTTPStatus
 from http.cookies import CookieError, SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -47,11 +48,47 @@ class App:
         self.bulk = Bulk()
         self.scanning = threading.Lock()
         env = lambda name, default: int(os.environ.get(name, default))
+        self.scan_every = env("SWIPE_SCAN_MINUTES", 5) * 60
+        self.scan_after = 0.0  # 這個時間之前不自動掃描
+        self.scan_error = ""
         self.queues = {
             "video": Queue(env("SWIPE_TRANSCODE_JOBS", 3), env("SWIPE_TRANSCODE_QUEUE", 5), grace=10),
             "preview": Queue(env("SWIPE_PREVIEW_JOBS", 4), env("SWIPE_PREVIEW_QUEUE", 100)),
             "archive": Queue(env("SWIPE_PREVIEW_JOBS", 4), env("SWIPE_PREVIEW_QUEUE", 100)),
         }
+
+
+    def scan(self, retry: bool = True) -> int | None:
+        """重新掃描。拿到 scanning 之後才能呼叫。"""
+        wait = min(self.scan_every, 30)  # 沒掃完的,早一點再試
+        try:
+            n = self.lib.scan(retry)
+            if n is not None:
+                wait = self.scan_every
+            self.scan_error = ""
+            return n
+        except (OSError, SwipeError) as e:
+            if str(e) != self.scan_error:  # NAS 斷線時會一直重試,同樣的錯誤只印一次
+                print(f"swipe-sort: {e}", flush=True)
+            self.scan_error = str(e)
+            raise
+        finally:
+            self.scan_after = time.monotonic() + wait
+
+    def scan_soon(self) -> None:
+        """有人開著網頁,而且離上次掃描夠久,就在背景重新掃描。沒有人看的時候不讀 NAS。"""
+        if (not self.scan_every or time.monotonic() < self.scan_after or self.bulk.status()["running"]
+                or not self.scanning.acquire(blocking=False)):
+            return
+
+        def work():
+            try:
+                self.scan(retry=False)
+            except (OSError, SwipeError):
+                pass  # 已經印出來了
+            finally:
+                self.scanning.release()
+        threading.Thread(target=work, daemon=True).start()
 
 
 def make_handler(app: App):
@@ -239,6 +276,9 @@ def make_handler(app: App):
                     return self._json(jobs)
                 if url.path == "/api/bulk":
                     return self._json(app.bulk.status())
+                if url.path == "/api/changes":
+                    app.scan_soon()
+                    return self._json({"rev": app.lib.rev, "scanning": app.scanning.locked()})
                 if url.path == "/api/folders":
                     return self._json({"folders": app.lib.folders(), "stats": app.lib.stats()})
                 if url.path == "/api/folder-info":
@@ -386,10 +426,12 @@ def make_handler(app: App):
                 if url.path == "/api/reset-kept":
                     return self._json({"reset": lib.reset_kept(body.get("folder", ""))})
                 if url.path == "/api/rescan":
-                    if not app.scanning.acquire(blocking=False):
+                    app.bulk.check_idle()  # 刪除中掃描的結果一直是舊的,會重來很多次
+                    if not app.scanning.acquire(timeout=60):  # 可能剛好在自動掃描
                         return self._error("正在掃描中", HTTPStatus.CONFLICT)
                     try:
-                        return self._json({"total": lib.scan()})
+                        n = app.scan()
+                        return self._json({"total": n, "followed": lib.followed, "rev": lib.rev})
                     finally:
                         app.scanning.release()
                 return self._error("not found", HTTPStatus.NOT_FOUND)
@@ -442,7 +484,10 @@ def main(argv: list[str] | None = None) -> None:
 
     def first_scan():
         with app.scanning:
-            n = lib.scan()
+            try:
+                n = app.scan()
+            except (OSError, SwipeError):
+                return  # 已經印出來了,打開網頁時會再試
         print(f"swipe-sort: 掃描完成,共 {n} 個檔案", flush=True)
 
     threading.Thread(target=first_scan, daemon=True).start()

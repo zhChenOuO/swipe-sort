@@ -68,6 +68,7 @@ body.menu-closed #sidebar { display: none; }
 .node.done .n { color: var(--muted); }
 .chip { background: var(--panel); border: 1px solid var(--line); border-radius: 999px;
   padding: 5px 12px; white-space: nowrap; }
+#rescan-btn.new { border-color: var(--good); color: var(--good); }
 .chip.danger { border-color: var(--bad); color: var(--bad); }
 .spacer { flex: 1; }
 
