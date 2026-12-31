@@ -6,6 +6,7 @@ from pathlib import Path
 
 from swipesort.core import KEEP, Library, SwipeError
 from swipesort.dupes import EDGE, Finder
+from tests.util import drain
 
 
 class DupesTest(unittest.TestCase):
@@ -56,7 +57,7 @@ class DupesTest(unittest.TestCase):
     def test_remove_and_undo(self):
         r = self.find()
         ids = [i["id"] for g in r["groups"] for i in g[1:]]
-        self.assertEqual(self.f.remove(r["run"], ids), {"count": 2, "failed": []})
+        self.assertEqual(drain(self.f.remove(r["run"], ids)), {"done": 2, "count": 2, "freed": 0, "failed": []})
         self.assertFalse((self.root / "a/x.jpg").exists())
         self.assertTrue((self.root / "b/x.jpg").exists())
         self.assertEqual(self.f.result()["groups"], [])
@@ -67,18 +68,18 @@ class DupesTest(unittest.TestCase):
     def test_never_removes_the_last_copy(self):
         r = self.find()
         every = [i["id"] for g in r["groups"] for i in g]
-        out = self.f.remove(r["run"], every)
+        out = drain(self.f.remove(r["run"], every))
         self.assertEqual((out["count"], len(out["failed"])), (0, 4))
         (self.root / "b/x.jpg").write_bytes(b"edit")  # 要留下的那個改過了,就不能刪另一個
         (self.root / "a/v.mp4").unlink()
-        out = self.f.remove(r["run"], [i["id"] for g in r["groups"] for i in g[1:]])
+        out = drain(self.f.remove(r["run"], [i["id"] for g in r["groups"] for i in g[1:]]))
         self.assertEqual((out["count"], len(out["failed"])), (0, 2))
         self.assertTrue((self.root / "a/x.jpg").exists() and (self.root / "a/v (1).mp4").exists())
 
     def test_changed_file_is_not_removed_and_old_list_is_refused(self):
         r = self.find()
         (self.root / "a/x.jpg").write_bytes(b"new!")
-        out = self.f.remove(r["run"], [r["groups"][1][1]["id"]])
+        out = drain(self.f.remove(r["run"], [r["groups"][1][1]["id"]]))
         self.assertEqual((out["count"], len(out["failed"])), (0, 1))
         self.lib.scan()
         self.assertEqual(len(self.find()["groups"]), 1)  # 快取沒有用到舊的雜湊

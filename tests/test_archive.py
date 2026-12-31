@@ -8,6 +8,7 @@ import zipfile
 from pathlib import Path
 from unittest import mock
 
+from tests.util import drain
 from swipesort import archive, sandbox
 from swipesort.archive import ArchiveError, Archives, Passwords, _parse_rar, listing
 from swipesort.core import Library, SwipeError, archive_kind
@@ -242,7 +243,7 @@ class ArchiveTest(unittest.TestCase):
         for d in ("trash", "keep"):
             with self.assertRaises(SwipeError):
                 lib.decide("only/a.zip", d)
-        self.assertEqual(lib.decide_all("", "trash")["count"], 1)
+        self.assertEqual(drain(lib.trash_all(""))["count"], 1)
         self.assertTrue((self.root / "only/a.zip").exists())
         with self.assertRaises(SwipeError):
             lib.archive_path("../x.zip")

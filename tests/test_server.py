@@ -39,6 +39,17 @@ class ServerTest(unittest.TestCase):
         self.lib._db.close()
         self.tmp.cleanup()
 
+    def bulk(self, path, body):
+        """開始背景刪除,等它做完。"""
+        t = self.get_json(path, body)
+        for _ in range(500):
+            r = self.get_json("/api/bulk")
+            self.assertEqual(r["id"], t["id"])
+            if not r["running"]:
+                return r
+            time.sleep(0.01)
+        self.fail("沒有做完")
+
     def req(self, path, body=None, headers=None):
         data = None if body is None else json.dumps(body).encode()
         r = urllib.request.Request(self.base + path, data=data, headers=headers or {})
@@ -85,6 +96,14 @@ class ServerTest(unittest.TestCase):
         with self.assertRaises(urllib.error.HTTPError) as cm:
             self.req("/api/purge", {})
         self.assertEqual(cm.exception.code, 400)
+        self.assertEqual(self.get_json("/api/decide-all", {"folder": "sub", "decision": "keep"}), {"count": 1})
+        self.assert_status(400, "/api/decide-all", {"folder": "", "decision": "maybe"})
+        self.assertEqual(self.bulk("/api/decide-all", {"folder": "", "decision": "trash"})["count"], 1)
+        r = self.bulk("/api/purge", {"confirm": "DELETE"})
+        self.assertEqual((r["kind"], r["count"], r["freed"]), ("purge", 1, 6))
+        self.cookie = None
+        self.assert_status(401, "/api/bulk")
+        self.assert_status(401, "/api/bulk/stop", {})
 
     def test_archive_passwords(self):
         self.get_json("/api/archive-passwords", {"passwords": ["a", "b"]})
@@ -140,10 +159,10 @@ class ServerTest(unittest.TestCase):
                 break
             time.sleep(0.02)
         self.assertEqual([len(g) for g in r["groups"]], [3])
-        out = self.get_json("/api/duplicates/trash", {"run": r["run"], "ids": [i["id"] for i in r["groups"][0][1:]]})
+        out = self.bulk("/api/duplicates/trash", {"run": r["run"], "ids": [i["id"] for i in r["groups"][0][1:]]})
         self.assertEqual(out["count"], 2)
         info = self.get_json("/api/folder-info?path=sub")
-        self.assertEqual(self.get_json("/api/trash-folder", {"path": "sub", "files": info["files"]})["failed"], [])
+        self.assertEqual(self.bulk("/api/trash-folder", {"path": "sub", "files": info["files"]})["failed"], 0)
         self.assertFalse((self.lib.root / "sub").exists())
         self.cookie = None
         for path, body in (("/api/duplicates", None), ("/api/folder-info?path=sub", None),

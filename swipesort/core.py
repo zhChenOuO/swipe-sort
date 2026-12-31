@@ -13,6 +13,7 @@ import threading
 import time
 from dataclasses import dataclass, replace
 from pathlib import Path, PurePosixPath
+from typing import Callable, Iterator
 
 IMAGE_EXT = {
     ".jpg", ".jpeg", ".png", ".gif", ".webp", ".bmp", ".tif", ".tiff",
@@ -45,6 +46,11 @@ def skipped(name: str) -> bool:
     # . 開頭:隱藏檔、macOS 的 ._xxx、我們自己的垃圾桶
     # @ / # 開頭:Synology 的 @eaDir、#recycle、#snapshot
     return name[:1] in (".", "@", "#")
+
+
+# 刪除很多檔案時,每一批最多做幾個、最多做幾秒,就放開鎖讓其他操作進來
+BATCH = 50
+BATCH_SECONDS = 0.5
 
 
 class SwipeError(Exception):
@@ -92,6 +98,7 @@ class Library:
         # decisions 裡的路徑會跟著改成新的,所以待處理、已保留的狀態不變
         self._db.execute("CREATE TABLE IF NOT EXISTS moves (seq INTEGER NOT NULL, src TEXT NOT NULL, dst TEXT NOT NULL)")
         self._db.commit()
+        self._bulk_seq: int | None = None  # 正在分批刪除的那一批
         self._moved = 0  # 掃描到一半有東西搬走時,掃描結果是舊的,要重來
         self._paths: list[str] = []
         self._entries: dict[str, Entry] = {}
@@ -305,9 +312,12 @@ class Library:
 
     # ---------- 決定 / 還原 ----------
 
-    def _next_seq(self) -> int:
+    def _last_seq(self) -> int:
         return self._db.execute("SELECT MAX((SELECT COALESCE(MAX(seq), 0) FROM decisions),"
-                                " (SELECT COALESCE(MAX(seq), 0) FROM moves)) + 1").fetchone()[0]
+                                " (SELECT COALESCE(MAX(seq), 0) FROM moves))").fetchone()[0]
+
+    def _next_seq(self) -> int:
+        return max(self._last_seq(), self._bulk_seq or 0) + 1
 
     def _folder(self, folder: str) -> str:
         """檢查搬移的目標資料夾,回傳正規化後的相對路徑。"""
@@ -365,6 +375,8 @@ class Library:
     def trash(self, rel: str) -> dict:
         """瀏覽模式用:不管有沒有處理過都移到垃圾桶。decide 遇到處理過的會拒絕,
         避免另一個裝置的舊畫面誤刪已保留的檔案。"""
+        if archive_kind(rel):
+            return self.trash_archive(rel)
         with self._lock:
             src = self.file_path(rel)
             row = self._db.execute("SELECT decision, seq FROM decisions WHERE path = ?", (rel,)).fetchone()
@@ -382,40 +394,111 @@ class Library:
             self._decided.add(rel)
             return {"path": rel, "decision": TRASH, "trash_path": trash_rel, "pending": pending}
 
-    def trash_many(self, rels: list[str]) -> dict:
-        """一次移走很多檔案,不管有沒有處理過,也不限圖片和影片。同一批共用一個 seq,undo 會整批撤回。"""
+    def _volumes(self, rel: str) -> list[str]:
+        """壓縮檔的所有分卷。清單上只看得到第 1 卷,只刪它的話,其他卷會留下來又看不到。"""
+        folder, name = folder_of(rel), PurePosixPath(rel).name
+        stem, ext = os.path.splitext(name)
+        if m := re.fullmatch(r"(.+\.part)0*1\.rar", name, re.I):
+            others = re.escape(m[1]) + r"\d+\.rar"
+        elif ext.lower() == ".rar":
+            others = re.escape(stem) + r"\.[r-z]\d\d"
+        elif ext.lower() == ".zip":
+            others = re.escape(stem) + r"\.z\d\d"
+        else:
+            return [rel]
+        names = sorted(n for n in os.listdir(self.root / folder) if n != name and re.fullmatch(others, n, re.I))
+        return [rel, *(f"{folder}/{n}" if folder else n for n in names)]
+
+    def trash_archive(self, rel: str) -> dict:
+        """壓縮檔和它的所有分卷移到垃圾桶,共用一個 seq,undo 會一起撤回。"""
         with self._lock:
-            seq, now, done, failed = self._next_seq(), time.time(), set(), []
-            try:
-                for rel in rels:
-                    try:
-                        src = self._abs(rel)
-                        if src != self.root / rel or not src.is_file():
-                            raise SwipeError("不是一般檔案,或是符號連結")
-                        row = self._db.execute("SELECT decision, seq FROM decisions WHERE path = ?", (rel,)).fetchone()
-                        if row and row[0] != KEEP:
-                            raise SwipeError("同一個位置還有刪除或搬移的紀錄")
-                        size = src.stat().st_size
-                        trash_rel = self._move_to_trash(rel, src)
-                    except (OSError, SwipeError) as e:
-                        failed.append(f"{rel}: {e}")
-                        continue
-                    self._db.execute(
-                        "INSERT OR REPLACE INTO decisions (path, decision, trash_path, size, seq, at, kept_seq)"
-                        " VALUES (?, ?, ?, ?, ?, ?, ?)",
-                        (rel, TRASH, trash_rel, size, seq, now, row[1] if row else None))
-                    done.add(rel)
-                    if len(done) % 100 == 0:  # 中途當機時,最多只有一小批沒有記到
-                        self._db.commit()
-            finally:
+            if self.archive_path(rel) != self.root / rel:
+                raise SwipeError(f"是符號連結,沒有刪除: {rel}")
+            rels, seq, first, size = self._volumes(rel), self._next_seq(), None, 0
+            for r in rels:  # 先全部檢查過才開始搬,不要只搬走一部分
+                if self._abs(r) != self.root / r or not (self.root / r).is_file():
+                    raise SwipeError(f"不是一般檔案,沒有刪除: {r}")
+                if self._db.execute("SELECT 1 FROM decisions WHERE path = ?", (r,)).fetchone():
+                    raise SwipeError(f"同一個位置還有刪除或搬移的紀錄: {r}")
+            for n, r in enumerate(rels):
+                try:
+                    size = (self.root / r).stat().st_size
+                    trash_rel = self._move_to_trash(r, self.root / r)
+                except OSError as e:
+                    raise SwipeError(f"只移走了 {n} 個分卷: {e}" if n else str(e)) from e
+                self._db.execute("INSERT INTO decisions (path, decision, trash_path, size, seq, at)"
+                                 " VALUES (?, ?, ?, ?, ?, ?)", (r, TRASH, trash_rel, size, seq, time.time()))
                 self._db.commit()
-                self._decided |= done
-                for rel in done:
-                    self._entries.pop(rel, None)
-                    self._archives.pop(rel, None)
-                self._paths = sorted(self._entries)
-                self._archive_paths = sorted(self._archives)
-            return {"count": len(done), "failed": failed}
+                self._decided.add(r)
+                self._forget({r})
+                first = first or trash_rel
+            return {"path": rel, "decision": TRASH, "trash_path": first, "pending": False, "count": len(rels)}
+
+    def _batches(self, rels: list[str], one: Callable[[str], int], finish: Callable[[], None]) -> Iterator[dict]:
+        """拿著鎖一次做一批,每做完一批 yield 一次結果。one 處理一個,回傳釋放的位元組;
+        finish 在每一批的最後把做完的記下來,中途當機時,最多只有一批沒有記到。"""
+        i = 0
+        while i < len(rels):
+            r = {"done": 0, "count": 0, "freed": 0, "failed": []}
+            end = time.monotonic() + BATCH_SECONDS
+            with self._lock:
+                try:
+                    for rel in rels[i:i + BATCH]:
+                        r["done"] += 1
+                        try:
+                            r["freed"] += one(rel)
+                            r["count"] += 1
+                        except (OSError, SwipeError) as e:
+                            r["failed"].append(f"{rel}: {e}")
+                        if time.monotonic() > end:
+                            break
+                finally:
+                    finish()
+            i += r["done"]
+            yield r
+
+    def trash_many(self, rels: list[str], check: Callable[[str], None] | None = None) -> Iterator[dict]:
+        """分批移走很多檔案,不管有沒有處理過,也不限圖片和影片。同一批共用一個 seq,undo 會整批撤回。
+        check 在搬走每個檔案之前呼叫,不能刪就丟出 SwipeError。"""
+        with self._lock:
+            seq = self._bulk_seq = self._next_seq()
+        gone: set[str] = set()
+
+        def one(rel: str) -> int:
+            src = self._abs(rel)
+            if src != self.root / rel or not src.is_file():
+                raise SwipeError("不是一般檔案,或是符號連結")
+            if check:
+                check(rel)
+            row = self._db.execute("SELECT decision, seq FROM decisions WHERE path = ?", (rel,)).fetchone()
+            if row and row[0] != KEEP:
+                raise SwipeError("同一個位置還有刪除或搬移的紀錄")
+            size = src.stat().st_size
+            trash_rel = self._move_to_trash(rel, src)
+            self._db.execute(
+                "INSERT OR REPLACE INTO decisions (path, decision, trash_path, size, seq, at, kept_seq)"
+                " VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (rel, TRASH, trash_rel, size, seq, time.time(), row[1] if row else None))
+            gone.add(rel)
+            return 0
+
+        def finish() -> None:
+            self._db.commit()
+            self._decided |= gone
+            self._forget(gone)
+            gone.clear()
+        try:
+            yield from self._batches(rels, one, finish)
+        finally:
+            with self._lock:
+                self._bulk_seq = None
+
+    def _forget(self, gone: set[str]) -> None:
+        """檔案已經不在原位,從清單拿掉。"""
+        for name, paths in (("_entries", "_paths"), ("_archives", "_archive_paths")):
+            entries = getattr(self, name)
+            if any([entries.pop(rel, None) for rel in gone]):
+                setattr(self, paths, [p for p in getattr(self, paths) if p in entries])
 
     # ---------- 拖拉搬移 ----------
 
@@ -574,19 +657,23 @@ class Library:
                     pass
         return info
 
-    def trash_folder(self, folder: str, expect: int) -> dict:
-        """整個資料夾(含子資料夾)移到垃圾桶。expect 是使用者確認時看到的檔案數。"""
-        with self._lock:
-            folder, files = self._folder_files(folder)
-            if len(files) != expect:
-                raise SwipeError("資料夾的內容已經改變，請再確認一次")
-            r = self.trash_many(files)
-            for dirpath, _, _ in os.walk(self.root / folder, topdown=False):
-                try:
-                    os.rmdir(dirpath)  # 只會移除空的資料夾
-                except OSError:
-                    pass
-            return {**r, "left": (self.root / folder).exists()}
+    def trash_folder(self, folder: str, expect: int) -> tuple[int, Iterator[dict]]:
+        """整個資料夾(含子資料夾)移到垃圾桶。expect 是使用者確認時看到的檔案數。回傳總數和分批的步驟。"""
+        folder, files = self._folder_files(folder)
+        if len(files) != expect:
+            raise SwipeError("資料夾的內容已經改變，請再確認一次")
+
+        def steps() -> Iterator[dict]:
+            yield from self.trash_many(files)
+            with self._lock:
+                for dirpath, _, _ in os.walk(self.root / folder, topdown=False):
+                    try:
+                        os.rmdir(dirpath)  # 只會移除空的資料夾
+                    except OSError:
+                        pass
+                left = (self.root / folder).exists()
+            yield {"left": left}
+        return len(files), steps()
 
     def _move_to_trash(self, rel: str, src: Path) -> str:
         trash_rel = self._free_name(self.trash_root, rel)
@@ -595,41 +682,28 @@ class Library:
         shutil.move(str(src), str(dst))
         return trash_rel
 
-    def decide_all(self, folder: str, decision: str) -> dict:
-        """folder(含子資料夾)裡還沒決定的檔案全部保留或全部刪除。
-        同一批共用一個 seq,undo 會整批撤回。"""
-        if decision not in (KEEP, TRASH):
-            raise SwipeError(f"未知的決定: {decision!r}")
-        folder = folder.strip("/")
+    def _pending(self, folder: str) -> list[str]:
+        return [r for r in self._in_folder(folder.strip("/"), self._paths) if r not in self._decided]
+
+    def keep_all(self, folder: str) -> int:
+        """folder(含子資料夾)裡還沒決定的檔案全部保留。同一批共用一個 seq,undo 會整批撤回。"""
         with self._lock:
-            start = bisect.bisect_left(self._paths, folder + "/") if folder else 0
-            pending = []
-            for rel in self._paths[start:]:
-                if not in_folder(rel, folder):
-                    break
-                if rel not in self._decided:
-                    pending.append(rel)
-            seq, now = self._next_seq(), time.time()
-            done, failed = [], []
-            try:
-                for rel in pending:
-                    trash_rel = None
-                    if decision == TRASH:
-                        try:
-                            trash_rel = self._move_to_trash(rel, self.file_path(rel))
-                        except (OSError, SwipeError) as e:
-                            failed.append(f"{rel}: {e}")
-                            continue
-                    done.append((rel, decision, trash_rel, self._entries[rel].size, seq, now))
-            finally:
-                # 搬到一半出錯也要把已經搬走的記下來,不然 undo 找不回來
-                self._db.executemany(
-                    "INSERT INTO decisions (path, decision, trash_path, size, seq, at) VALUES (?, ?, ?, ?, ?, ?)",
-                    done,
-                )
-                self._db.commit()
-                self._decided.update(r[0] for r in done)
-            return {"count": len(done), "failed": failed}
+            pending, seq, now = self._pending(folder), self._next_seq(), time.time()
+            self._db.executemany("INSERT INTO decisions (path, decision, size, seq, at) VALUES (?, ?, ?, ?, ?)",
+                                 [(r, KEEP, self._entries[r].size, seq, now) for r in pending])
+            self._db.commit()
+            self._decided.update(pending)
+            return len(pending)
+
+    def trash_all(self, folder: str) -> tuple[int, Iterator[dict]]:
+        """folder(含子資料夾)裡還沒決定的檔案全部刪除。回傳總數和分批的步驟。"""
+        with self._lock:
+            pending = self._pending(folder)
+
+        def check(rel: str) -> None:
+            if rel in self._decided:  # 刪到一半時,有人先標成保留
+                raise SwipeError("已經處理過,沒有刪除")
+        return len(pending), self.trash_many(pending, check)
 
     def _revert(self, rel: str, decision: str, trash_rel: str | None) -> None:
         if decision == TRASH:
@@ -670,6 +744,8 @@ class Library:
     def undo(self) -> dict | None:
         """撤回最後一個決定(保留或刪除都算),回傳那個檔案;整批的會整批撤回。"""
         with self._lock:
+            if self._bulk_seq is not None and self._last_seq() <= self._bulk_seq:
+                raise SwipeError("正在刪除檔案，請等它完成，或先按停止")
             seq = self._db.execute("SELECT MAX(seq) FROM moves").fetchone()[0]
             if seq is not None and seq == self._next_seq() - 1:
                 return self._undo_moves(seq)
@@ -689,7 +765,7 @@ class Library:
                 return {"undone": rows[0][1], "batch": len(rows) - len(failed), "failed": failed}
             rel, decision, trash_rel = rows[0]
             self._revert(rel, decision, trash_rel)
-            e = self._entries.get(rel)
+            e = self._entries.get(rel) or self._archives.get(rel)
             now = self._db.execute("SELECT decision FROM decisions WHERE path = ?", (rel,)).fetchone()
             return {"undone": decision, **(e.as_dict() if e else {"path": rel}),
                     "decision": now[0] if now else None, "pending": rel not in self._decided}
@@ -738,33 +814,38 @@ class Library:
             self._decided.difference_update(rows)
             return len(rows)
 
-    def purge(self) -> dict:
-        """永久刪除垃圾桶裡的檔案。這一步不能還原。"""
+    def purge(self) -> tuple[int, Iterator[dict]]:
+        """永久刪除現在垃圾桶裡的檔案。這一步不能還原。回傳總數和分批的步驟。"""
         with self._lock:
-            deleted, freed, failed = 0, 0, []
-            for item in self.trash_items():
-                try:
-                    p = self._abs(item["trash_path"], trash=True)
-                    if p.exists():
-                        freed += p.stat().st_size
-                        p.unlink()
-                    self._prune_trash_dirs(p.parent)
-                except (OSError, SwipeError) as e:
-                    failed.append(f"{item['path']}: {e}")
-                    continue
-                self._db.execute("DELETE FROM decisions WHERE path = ?", (item["path"],))
-                self._decided.discard(item["path"])
-                self._entries.pop(item["path"], None)
-                # 搬過來之後又刪掉的:檔案已經不在,那次搬移也不能再撤回,不然還原會一直卡在它
-                for (old,) in self._db.execute("SELECT path FROM decisions WHERE decision = ? AND trash_path = ?",
-                                               (MOVE, item["path"])).fetchall():
-                    self._db.execute("DELETE FROM decisions WHERE path = ?", (old,))
-                    self._decided.discard(old)
-                    self._entries.pop(old, None)
-                deleted += 1
+            items = {p: (t, seq) for p, t, seq in self._db.execute(
+                "SELECT path, trash_path, seq FROM decisions WHERE decision = ? ORDER BY seq DESC", (TRASH,))}
+        gone: set[str] = set()
+
+        def one(rel: str) -> int:
+            if self._db.execute("SELECT trash_path, seq FROM decisions WHERE path = ? AND decision = ?",
+                                (rel, TRASH)).fetchone() != items[rel]:
+                raise SwipeError("已經還原,沒有刪除")
+            p = self._abs(items[rel][0], trash=True)
+            size = 0
+            if p.exists():
+                size = p.stat().st_size
+                p.unlink()
+            self._prune_trash_dirs(p.parent)
+            self._db.execute("DELETE FROM decisions WHERE path = ?", (rel,))
+            gone.add(rel)
+            # 搬過來之後又刪掉的:檔案已經不在,那次搬移也不能再撤回,不然還原會一直卡在它
+            for (old,) in self._db.execute("SELECT path FROM decisions WHERE decision = ? AND trash_path = ?",
+                                           (MOVE, rel)).fetchall():
+                self._db.execute("DELETE FROM decisions WHERE path = ?", (old,))
+                gone.add(old)
+            return size
+
+        def finish() -> None:
             self._db.commit()
-            self._paths = sorted(self._entries)
-            return {"deleted": deleted, "freed": freed, "failed": failed}
+            self._decided -= gone
+            self._forget(gone)
+            gone.clear()
+        return len(items), self._batches(list(items), one, finish)
 
     def _prune_trash_dirs(self, d: Path) -> None:
         while d != self.trash_root and self.trash_root in d.parents:

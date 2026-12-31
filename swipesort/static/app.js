@@ -20,9 +20,9 @@ const state = {
   mode: load("mode", "sort") === "browse" ? "browse" : "sort",
   // 檢視方式:單張,或大(l)、中(m)、小(s)圖示
   // 兩種模式各記各的
-  views: { browse: savedView("view"), sort: savedView("sort-view") },
+  views: { browse: savedView("browse-view"), sort: savedView("sort-view2") },
   get view() { return this.views[this.mode]; },
-  lastGrid: "m",
+  lastGrid: "l",
   order: load("order", "path"),
   // 瀏覽模式:可以前後翻,不做任何決定
   browse: { items: [], index: 0, after: "", exhausted: false, loading: null },
@@ -46,7 +46,7 @@ const sortList = {
 const list = () => (browsing() ? state.browse : sortList);
 const current = () => state.queue[state.pos];
 
-function savedView(k) { const v = load(k, "single"); return ["l", "m", "s"].includes(v) ? v : "single"; }
+function savedView(k) { const v = load(k, "l"); return ["single", "m", "s"].includes(v) ? v : "l"; }
 function load(k, d) { try { return localStorage.getItem("swipe-sort:" + k) ?? d; } catch { return d; } }
 function save(k, v) { try { localStorage.setItem("swipe-sort:" + k, v); } catch {} }
 
@@ -352,7 +352,7 @@ function resetQueue() {
   state.queue = [];
   state.pos = 0;
   state.after = "";
-  state.exhausted = false;
+  state.exhausted = deletingHere();
   state.loading = null;
   render();
   return refill();
@@ -610,7 +610,7 @@ function render() {
   // 處理完最後一個時,退回前面跳過、還沒決定的
   if (state.exhausted) state.pos = Math.min(state.pos, Math.max(0, state.queue.length - 1));
   const cur = current();
-  showEmpty(cur, state.exhausted, "這個資料夾已經整理完了 🎉");
+  showEmpty(cur, state.exhausted, deletingHere() ? DELETING : "這個資料夾已經整理完了 🎉");
   showInfo(cur, cur ? ` · ${fmtSize(cur.size)} · ${fmtDate(cur.mtime)}` : "");
   for (const id of ["trash-action", "keep-action"]) $(id).disabled = !cur;
   $("prev-action").disabled = state.pos <= 0;
@@ -690,8 +690,8 @@ function renderStrip() {
     const it = prev.item;
     // 保留的還在原位,刪除的在垃圾桶,搬移的在新位置
     const loc = prev.decision === "keep" ? it.path : prev.trash_path;
-    const src = loc ? previewUrl(loc, 200, prev.decision === "trash") : null;
-    p = thumb("prev", src, it.kind === "video" ? "🎬" : "🖼");
+    const src = loc && it.kind !== "archive" ? previewUrl(loc, 200, prev.decision === "trash") : null;
+    p = thumb("prev", src, { video: "🎬", archive: "📦" }[it.kind] ?? "🖼");
     const m = document.createElement("span");
     m.className = `mark ${prev.decision}`;
     m.textContent = { keep: "✓", trash: "✕", move: "➜" }[prev.decision];
@@ -795,7 +795,7 @@ async function undo() {
     const inFolder = !state.folder || item.path.startsWith(state.folder + "/");
     if (browsing()) {
       if (inFolder && item.kind) browseRestored(item);
-    } else if (inFolder && item.kind && item.pending) {
+    } else if (inFolder && item.kind && item.kind !== "archive" && item.pending) {
       // 插在目前的位置,還原後馬上看到它,下一張就是剛才在看的
       const old = state.queue.findIndex((i) => i.path === item.path);
       if (old >= 0) state.queue.splice(old, 1);
@@ -819,14 +819,15 @@ async function browseTrash(item) {
   state.busy = true;
   try {
     const r = await api("/api/trash-item", { path: item.path });
-    state.history.push({ item, decision: "trash", trash_path: r.trash_path });
-    bump(item.path, r.pending ? -1 : 0, 1);
+    const n = r.count ?? 1; // 壓縮檔會連同所有分卷一起刪除
+    state.history.push(n > 1 ? { batch: n, decision: "trash" } : { item, decision: "trash", trash_path: r.trash_path });
+    bump(item.path, r.pending ? -1 : 0, n);
     const i = b.items.indexOf(item);
     b.items.splice(i, 1);
     if (i < b.index) b.index--;
     b.index = Math.max(0, Math.min(b.index, b.items.length - 1));
     if (b === state.browse && browsing()) render();
-    toast(`已移到垃圾桶：${baseName(item.path)}（按右鍵可以還原）`);
+    toast(`已移到垃圾桶：${baseName(item.path)}${n > 1 ? `（共 ${n} 個分卷）` : ""}（按右鍵可以還原）`);
     refreshFoldersSoon();
   } catch (e) {
     toast(`沒刪除成功：${e.message}`);
@@ -918,13 +919,17 @@ function applyView() {
 
 function setView(view) {
   state.views[state.mode] = view;
-  save(browsing() ? "view" : "sort-view", view);
   applyView();
   render();
   if (gridding()) gridSelect(list().index);
   else dropGrid();
 }
-$("view-bar").onclick = (e) => { if (e.target.dataset.view) setView(e.target.dataset.view); };
+$("view-bar").onclick = (e) => {
+  const { view } = e.target.dataset;
+  if (!view) return;
+  save(browsing() ? "browse-view" : "sort-view2", view); // 點圖示打開單張只是暫時的,不記住
+  setView(view);
+};
 
 function makeIcon(it) {
   const el = document.createElement("button");
@@ -1040,7 +1045,7 @@ function gridSelect(i) {
 }
 
 function resetBrowse() {
-  state.browse = { items: [], index: 0, after: "", exhausted: false, loading: null };
+  state.browse = { items: [], index: 0, after: "", exhausted: deletingHere(), loading: null };
   render();
   return browseMore();
 }
@@ -1065,7 +1070,7 @@ function browseMore() {
 function renderBrowse() {
   const b = state.browse;
   const cur = b.items[b.index];
-  showEmpty(cur, b.exhausted, "這個資料夾沒有圖片或影片");
+  showEmpty(cur, b.exhausted, deletingHere() ? DELETING : "這個資料夾沒有圖片或影片");
   if (gridding()) return renderGrid();
   $("view-count").textContent = "";
   placeCards(cur, [b.items[b.index + 1], b.items[b.index - 1]]);
@@ -1122,7 +1127,13 @@ const menu = $("item-menu");
 
 function openMenu(x, y) {
   const item = list().items[list().index];
-  if (!item || item.arc || item.kind === "archive") return false; // 壓縮檔只能看
+  if (!item) return false;
+  if (item.arc) return showMenu([["✕ 刪除整個壓縮檔（移到垃圾桶）", () => trashOpenArchive(item.arc), "bad"]], x, y);
+  if (item.kind === "archive") {
+    clearPicked();
+    return showMenu([["📦 打開", () => openArchive(item.path)], ["✕ 刪除（移到垃圾桶）", () => browseTrash(item), "bad"],
+      ["↶ 還原上一步", undo]], x, y);
+  }
   if (picked.has(item)) return showMenu([[`📁 搬移選取的 ${picked.size} 個…`, () => openMove()], ["取消選取", clearPicked], ["↶ 還原上一步", undo]], x, y);
   clearPicked();
   const options = browsing()
@@ -1131,6 +1142,14 @@ function openMenu(x, y) {
     : [["✓ 保留", () => decide("keep")], ["✕ 刪除（移到垃圾桶）", () => decide("trash"), "bad"],
       ["📁 搬移…", () => openMove()], ["↶ 還原上一步", undo]];
   return showMenu(options, x, y);
+}
+
+// 壓縮檔裡的檔案不能單獨刪除,只能刪除整個壓縮檔
+function trashOpenArchive(path) {
+  if (!confirm(`把整個壓縮檔「${baseName(path)}」移到垃圾桶？\n裡面的所有檔案會一起移走。之後可以用「還原上一步」撤回。`)) return;
+  closeArchive();
+  const item = state.browse.items.find((i) => i.path === path);
+  if (item) browseTrash(item);
 }
 
 function folderMenu(path, x, y) {
@@ -1153,6 +1172,63 @@ $("tree").addEventListener("contextmenu", (e) => {
 });
 $("tree").addEventListener("scroll", closeMenu, { passive: true });
 
+// ---------- 分批刪除 ----------
+
+// 伺服器在背景分批刪除,這裡顯示進度。同一時間只有一次
+let bulk = null;
+const DELETING = "正在刪除這個資料夾裡的檔案，進度在最上方";
+const covers = (folder, path) => !folder || inside(path, folder);
+// 目前的資料夾正在整個刪掉:先不列出檔案,不然會看到剛刪掉的
+const deletingHere = () => !!bulk && covers(bulk.folder, state.folder) && (bulk.kind === "folder" || (bulk.kind === "trash" && !browsing()));
+
+function showBulk() {
+  $("bulk").hidden = !bulk;
+  if (!bulk) return;
+  const { kind, folder, done, total, failed, stopping } = bulk;
+  const what = kind === "purge" ? "正在永久刪除垃圾桶裡的檔案"
+    : kind === "duplicates" ? "正在把重複檔案移到垃圾桶" : `正在把「${folder || "全部"}」移到垃圾桶`;
+  $("bulk-text").textContent = `${stopping ? "正在停止" : what}：${done} / ${total}${failed ? `，${failed} 個失敗` : ""}`;
+  $("bulk-progress").value = total ? done / total : 0;
+  $("bulk-stop").disabled = stopping;
+}
+
+async function runBulk(t, mine = true) {
+  const at = state.history.length;
+  bulk = t;
+  if (deletingHere()) reload();
+  for (let wait = 150; bulk.running; wait = 500) {
+    await new Promise((r) => setTimeout(r, wait));
+    try {
+      const now = await api("/api/bulk");
+      bulk = now.id === t.id ? now : { ...bulk, running: false, error: "伺服器重新啟動了，沒有做完" };
+      if (bulk.running) showBulk();
+    } catch { // 連線斷了,伺服器還在繼續刪
+      showBulk();
+      $("bulk-text").textContent += "（連線中斷，正在重試）";
+    }
+  }
+  const r = bulk;
+  bulk = null;
+  showBulk();
+  const purge = r.kind === "purge";
+  // 刪除的時候可能又處理了別的檔案,那些排在這一批後面
+  if (mine && r.count && !purge) state.history.splice(at, 0, { batch: r.count, decision: "trash" });
+  const seen = state.folder;
+  if (r.kind === "folder" && !r.stopped && !r.error && inside(seen, r.folder)) save("folder", state.folder = parentOf(r.folder));
+  await loadFolders().catch(() => {});
+  if (!$("trash-view").hidden) await loadTrash().catch(() => {});
+  else if (!$("dup-view").hidden) { if (!purge) await loadDupes().catch(() => {}); }
+  else if (seen !== state.folder || (!purge && (covers(r.folder, seen) || covers(seen, r.folder)))) reload();
+  const done = purge ? `永久刪除了 ${r.count} 個，釋放 ${fmtSize(r.freed)}` : `已把 ${r.count} 個檔案移到垃圾桶`;
+  toast((r.error ? `刪除中斷：${r.error}。${done}` : r.stopped ? `已停止。${done}，剩下 ${r.total - r.done} 個沒有動` : done)
+    + (r.failed ? `，${r.failed} 個失敗：${r.errors[0]}` : "")
+    + (r.left && !r.failed ? "，隱藏檔案留在原位" : ""));
+}
+$("bulk-stop").onclick = () => {
+  $("bulk-stop").disabled = true;
+  api("/api/bulk/stop", {}).catch((e) => { toast(e.message); $("bulk-stop").disabled = false; });
+};
+
 let removing = false;
 async function trashFolder(path) {
   if (removing) return;
@@ -1163,14 +1239,7 @@ async function trashFolder(path) {
       .filter(([, n]) => n).map(([k, n]) => `${k} ${n} 個`).join("、");
     const kept = f.kept ? `\n其中 ${f.kept} 個已經標成保留，也會一起移走。` : "";
     if (!confirm(`把資料夾「${path}」和所有子資料夾移到垃圾桶？\n${kinds || "沒有檔案"}（${fmtSize(f.bytes)}）${kept}\n之後可以用「還原上一步」整批撤回。`)) return;
-    toast("處理中…");
-    const r = await api("/api/trash-folder", { path, files: f.files });
-    if (r.count) state.history.push({ batch: r.count, decision: "trash" });
-    if (state.folder === path || state.folder.startsWith(path + "/")) save("folder", state.folder = parentOf(path));
-    await loadFolders();
-    if ($("dup-view").hidden) reload(); else await loadDupes();
-    toast(r.failed.length ? `移走 ${r.count} 個，${r.failed.length} 個失敗：${r.failed[0]}`
-      : `已把「${baseName(path)}」的 ${r.count} 個檔案移到垃圾桶${r.left ? "，隱藏檔案留在原位" : ""}`);
+    runBulk(await api("/api/trash-folder", { path, files: f.files }));
   } catch (e) {
     toast(`沒移除成功：${e.message}`);
   } finally {
@@ -1398,10 +1467,8 @@ $("purge-btn").onclick = async () => {
   const n = state.stats.trashed ?? 0;
   if (!confirm(`永久刪除垃圾桶裡的 ${n} 個檔案（${fmtSize(state.stats.trash_bytes ?? 0)}）？\n這一步無法還原。`)) return;
   try {
-    const r = await api("/api/purge", { confirm: "DELETE" });
-    toast(`刪除了 ${r.deleted} 個，釋放 ${fmtSize(r.freed)}${r.failed.length ? `，${r.failed.length} 個失敗` : ""}`);
+    runBulk(await api("/api/purge", { confirm: "DELETE" }));
   } catch (e) { toast(e.message); }
-  await loadTrash();
 };
 
 // ---------- 重複檔案 ----------
@@ -1567,13 +1634,8 @@ $("dup-trash").onclick = async () => {
   const size = fmtSize(items.reduce((a, i) => a + i.size, 0));
   if (!confirm(`把 ${items.length} 個重複檔案（${size}）移到垃圾桶？\n每一組都會留下至少一個相同的檔案，包含還沒捲到的組。\n之後可以用「還原上一步」整批撤回。`)) return;
   $("dup-trash").disabled = true;
-  toast("處理中…");
   try {
-    const r = await api("/api/duplicates/trash", { run: dupes.run, ids: items.map((i) => i.id) });
-    if (r.count) state.history.push({ batch: r.count, decision: "trash" });
-    await loadFolders();
-    await loadDupes();
-    toast(`已把 ${r.count} 個移到垃圾桶${r.failed.length ? `，${r.failed.length} 個沒有刪除：${r.failed[0]}` : ""}`);
+    runBulk(await api("/api/duplicates/trash", { run: dupes.run, ids: items.map((i) => i.id) }));
   } catch (e) {
     toast(e.message);
     dupSummary();
@@ -1605,11 +1667,11 @@ async function decideAll(decision) {
   const name = state.folder || "全部";
   const what = decision === "keep" ? "全部標成保留" : "全部移到垃圾桶";
   if (!confirm(`把「${name}」剩下的 ${f.pending} 個檔案（含子資料夾）${what}？\n之後可以用「還原上一步」整批撤回。`)) return;
-  toast("處理中…");
   try {
     const r = await api("/api/decide-all", { folder: state.folder, decision });
+    if (decision === "trash") return void runBulk(r);
     if (r.count) state.history.push({ batch: r.count, decision });
-    toast(`已${decision === "keep" ? "保留" : "移到垃圾桶"} ${r.count} 個${r.failed.length ? `，${r.failed.length} 個失敗` : ""}`);
+    toast(`已保留 ${r.count} 個`);
     await loadFolders();
     await resetQueue();
   } catch (e) { toast(e.message); }
@@ -2047,4 +2109,5 @@ document.addEventListener("gesturestart", (e) => e.preventDefault());
 
 applyView();
 setModeLabel();
-loadFolders().then(reload).catch((e) => toast(`連不上伺服器：${e.message}`));
+loadFolders().then(reload).catch((e) => toast(`連不上伺服器：${e.message}`))
+  .then(() => api("/api/bulk")).then((t) => { if (t.running) runBulk(t, false); }).catch(() => {}); // 重新整理後接著顯示進度

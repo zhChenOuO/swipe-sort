@@ -19,6 +19,11 @@
   <button id="trash-btn" class="chip" title="垃圾桶">🗑 <span id="trash-count">0</span></button>
   <button id="rescan-btn" class="chip" title="重新掃描">⟳</button>
 </header>
+<div id="bulk" hidden>
+  <span id="bulk-text"></span>
+  <progress id="bulk-progress" aria-label="刪除進度" max="1"></progress>
+  <button id="bulk-stop" class="chip" type="button">停止</button>
+</div>
 
 <div id="layout">
 <aside id="sidebar" aria-label="資料夾"><div id="tree" role="tree" aria-label="資料夾"></div>

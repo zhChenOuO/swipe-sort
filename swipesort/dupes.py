@@ -14,6 +14,7 @@ import time
 from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from typing import Iterator
 
 from .core import KEEP, Entry, Library, SwipeError
 
@@ -195,8 +196,9 @@ class Finder:
                     state["groups"].append(items)
         return state
 
-    def remove(self, run, ids) -> dict:
-        """把 ids 移到垃圾桶。每一組都要有一個沒有改過的檔案留下來,不然整組都不動。"""
+    def remove(self, run, ids) -> tuple[int, Iterator[dict]]:
+        """把 ids 移到垃圾桶,回傳總數和分批的步驟。搬走每一個之前,都要確認同一組還有一個
+        沒有改過、也不在 ids 裡的檔案會留下來,不然就不動。"""
         if not isinstance(ids, list) or not all(type(i) is int for i in ids):
             raise SwipeError("ids 格式錯誤")
         with self._lock:
@@ -204,22 +206,20 @@ class Finder:
                 raise SwipeError("重複檔案的清單已經更新，請重新整理")
             found = self._groups
         ids = set(ids)
-        failed, paths, n = [], [], 0
-        with self.lib.lock:  # 檢查完到搬走之間,不讓別的操作動到檔案
-            for g in found:
-                chosen = [e for i, e in enumerate(g) if n + i in ids]
-                rest = [e for i, e in enumerate(g) if n + i not in ids]
-                n += len(g)
-                if not chosen:
-                    continue
-                ok = lambda e: self.lib.present(e.path) and self._same(self.lib.root / e.path, e)
-                if not any(map(ok, rest)):
-                    failed += [f"{e.path}: 沒有留下相同的檔案,沒有刪除" for e in chosen]
-                    continue
-                for e in chosen:
-                    if ok(e):
-                        paths.append(e.path)
-                    else:
-                        failed.append(f"{e.path}: 檔案已經改過或不在了")
-            r = self.lib.trash_many(paths)
-        return {**r, "failed": failed + r["failed"]}
+        chosen: dict[str, tuple[Entry, list[Entry]]] = {}
+        n = 0
+        for g in found:
+            rest = [e for i, e in enumerate(g) if n + i not in ids]
+            chosen |= {e.path: (e, rest) for i, e in enumerate(g) if n + i in ids}
+            n += len(g)
+
+        def ok(e: Entry) -> bool:
+            return self.lib.present(e.path) and self._same(self.lib.root / e.path, e)
+
+        def check(rel: str) -> None:
+            e, rest = chosen[rel]
+            if not any(map(ok, rest)):
+                raise SwipeError("沒有留下相同的檔案,沒有刪除")
+            if not ok(e):
+                raise SwipeError("檔案已經改過或不在了")
+        return len(chosen), self.lib.trash_many(list(chosen), check)

@@ -18,9 +18,10 @@ from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
 from .auth import ADMIN, SESSION_SECONDS, Auth, AuthError
-from .core import Library, SwipeError, media_kind
+from .core import KEEP, TRASH, Library, SwipeError, media_kind
 from . import transcode
 from .archive import Archives, Passwords
+from .bulk import Bulk
 from .dupes import Finder
 from .jobs import Cancelled, Full, Gone, Queue
 from .preview import preview, ready
@@ -43,6 +44,7 @@ class App:
         self.archives = Archives(self.cache_dir, self.passwords)
         self.auth = auth
         self.dupes = Finder(lib, data_dir)
+        self.bulk = Bulk()
         self.scanning = threading.Lock()
         env = lambda name, default: int(os.environ.get(name, default))
         self.queues = {
@@ -235,6 +237,8 @@ def make_handler(app: App):
                     elif q.get("path"):
                         jobs["ahead"] = app.queues["video"].ahead(str(app.lib.file_path(q["path"])))
                     return self._json(jobs)
+                if url.path == "/api/bulk":
+                    return self._json(app.bulk.status())
                 if url.path == "/api/folders":
                     return self._json({"folders": app.lib.folders(), "stats": app.lib.stats()})
                 if url.path == "/api/folder-info":
@@ -342,9 +346,16 @@ def make_handler(app: App):
                         return self._error("files 和 folders 必須是路徑清單")
                     if not isinstance(body.get("target"), str):
                         return self._error("需要 target")
+                    if folders:  # 刪到一半時資料夾換了位置,剩下的會找不到
+                        app.bulk.check_idle()
                     return self._json(lib.move_many(files, folders, body["target"], body.get("settle") is True))
                 if url.path == "/api/trash-folder":
-                    return self._json(lib.trash_folder(body.get("path", ""), body.get("files")))
+                    app.bulk.check_idle()
+                    folder = body.get("path", "")
+                    return self._json(app.bulk.start("folder", folder, lib.trash_folder(folder, body.get("files"))))
+                if url.path == "/api/bulk/stop":
+                    app.bulk.stop()
+                    return self._json({"ok": True})
                 if url.path == "/api/duplicates/start":
                     app.dupes.start(body.get("folder", ""))
                     return self._json({"ok": True})
@@ -352,19 +363,26 @@ def make_handler(app: App):
                     app.dupes.stop()
                     return self._json({"ok": True})
                 if url.path == "/api/duplicates/trash":
-                    return self._json(app.dupes.remove(body.get("run"), body.get("ids")))
+                    job = app.dupes.remove(body.get("run"), body.get("ids"))
+                    return self._json(app.bulk.start("duplicates", app.dupes.result(False)["folder"], job))
                 if url.path == "/api/decide-all":
-                    return self._json(lib.decide_all(body.get("folder", ""), body.get("decision", "")))
+                    folder, decision = body.get("folder", ""), body.get("decision")
+                    if decision == KEEP:
+                        return self._json({"count": lib.keep_all(folder)})
+                    if decision != TRASH:
+                        return self._error(f"未知的決定: {decision!r}")
+                    return self._json(app.bulk.start("trash", folder, lib.trash_all(folder)))
                 if url.path == "/api/undo":
                     return self._json({"item": lib.undo()})
                 if url.path == "/api/restore":
                     if body.get("all"):
+                        app.bulk.check_idle()
                         return self._json(lib.restore_all())
                     return self._json(lib.restore(body.get("path", "")))
                 if url.path == "/api/purge":
                     if body.get("confirm") != "DELETE":
                         return self._error("需要 confirm=DELETE")
-                    return self._json(lib.purge())
+                    return self._json(app.bulk.start("purge", "", lib.purge()))
                 if url.path == "/api/reset-kept":
                     return self._json({"reset": lib.reset_kept(body.get("folder", ""))})
                 if url.path == "/api/rescan":

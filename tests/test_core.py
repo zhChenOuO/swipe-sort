@@ -5,6 +5,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
+from tests.util import drain
 from swipesort.core import KEEP, MOVE, TRASH, TRASH_DIR, Library, SwipeError
 
 
@@ -100,8 +101,8 @@ class LibraryTest(unittest.TestCase):
         self.lib.restore("2024/b.png")
         self.assertEqual(self.lib.stats()["trashed"], 2)
 
-        r = self.lib.purge()
-        self.assertEqual(r["deleted"], 2)
+        r = drain(self.lib.purge())
+        self.assertEqual(r["count"], 2)
         self.assertFalse((self.root / TRASH_DIR / "a.jpg").exists())
         self.assertFalse((self.root / TRASH_DIR / "2025").exists())
         self.assertTrue((self.root / "2024/b.png").exists())
@@ -128,9 +129,9 @@ class LibraryTest(unittest.TestCase):
 
     def test_keep_all_and_batch_undo(self):
         self.lib.decide("2024/b.png", "trash")
-        self.assertEqual(self.lib.decide_all("2024", "keep")["count"], 2)
+        self.assertEqual(self.lib.keep_all("2024"), 2)
         self.assertEqual(self.paths(), ["2025/e.mov", "a.jpg"])
-        self.assertEqual(self.lib.decide_all("2024", "keep")["count"], 0)
+        self.assertEqual(self.lib.keep_all("2024"), 0)
         self.assertEqual(self.lib.undo(), {"undone": "keep", "batch": 2, "failed": []})
         self.assertEqual(self.paths("2024"), ["2024/trip/c.mp4", "2024/trip/d.heic"])
         # 整批撤回後,下一個 undo 是更早的單筆刪除
@@ -138,16 +139,14 @@ class LibraryTest(unittest.TestCase):
 
     def test_trash_all_and_batch_undo(self):
         self.lib.decide("2024/b.png", "keep")
-        r = self.lib.decide_all("2024", "trash")
-        self.assertEqual(r, {"count": 2, "failed": []})
+        r = drain(self.lib.trash_all("2024"))
+        self.assertEqual((r["count"], r["failed"]), (2, []))
         self.assertTrue((self.root / TRASH_DIR / "2024/trip/c.mp4").exists())
         self.assertTrue((self.root / "2024/b.png").exists())
         self.assertEqual(self.lib.stats()["trashed"], 2)
         self.assertEqual(self.lib.undo(), {"undone": "trash", "batch": 2, "failed": []})
         self.assertTrue((self.root / "2024/trip/c.mp4").exists())
         self.assertFalse((self.root / TRASH_DIR / "2024").exists())
-        with self.assertRaises(SwipeError):
-            self.lib.decide_all("2024", "maybe")
 
     def test_move_and_undo(self):
         r = self.lib.decide("a.jpg", "move", "2024/trip")
@@ -250,7 +249,7 @@ class LibraryTest(unittest.TestCase):
         self.lib.undo()
         self.assertNotIn("2025/a.jpg", self.paths())  # 還是算處理過
         self.lib.trash("2025/a.jpg")
-        self.lib.purge()
+        drain(self.lib.purge())
         self.assertIsNone(self.lib.undo())  # 檔案已經永久刪除,搬移不能再撤回
         self.assertNotIn("a.jpg", self.paths())
 
@@ -262,6 +261,51 @@ class LibraryTest(unittest.TestCase):
         self.lib.trash("a.jpg")
         self.assertEqual(self.lib.undo()["decision"], "keep")
 
+
+
+class ArchiveTrashTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        base = Path(self.tmp.name).resolve()
+        self.root = base / "m"
+        (self.root / "d").mkdir(parents=True)
+        for n in ("one.zip", "d/x.part1.rar", "d/x.part2.rar", "d/x.part10.rar", "d/xx.part2.rar", "d/o.rar", "d/o.r00",
+                  "d/o.r01", "d/o.rar.txt", "d/[1].zip", "d/[1].z01", "d/1.z01"):
+            (self.root / n).write_bytes(n.encode())
+        self.lib = Library(self.root, base / "swipe.db")
+        self.addCleanup(lambda: self.lib._db.close())
+
+    def names(self):
+        return sorted(p.relative_to(self.root).as_posix() for p in self.root.rglob("*")
+                      if p.is_file() and TRASH_DIR not in p.parts)
+
+    def test_single_and_undo(self):
+        r = self.lib.trash("one.zip")
+        self.assertEqual((r["count"], r["pending"]), (1, False))
+        self.assertNotIn("one.zip", [i["path"] for i in self.lib.listing()])
+        self.assertEqual(self.lib.trash_items()[0]["kind"], "archive")
+        back = self.lib.undo()
+        self.assertEqual((back["path"], back["kind"]), ("one.zip", "archive"))
+        self.assertIn("one.zip", [i["path"] for i in self.lib.listing()])
+
+    def test_volumes_go_together(self):
+        before = self.names()
+        for rel, gone in (("d/x.part1.rar", {"d/x.part1.rar", "d/x.part2.rar", "d/x.part10.rar"}),
+                          ("d/o.rar", {"d/o.rar", "d/o.r00", "d/o.r01"}), ("d/[1].zip", {"d/[1].zip", "d/[1].z01"})):
+            self.assertEqual(self.lib.trash(rel)["count"], len(gone))
+            self.assertEqual(set(before) - set(self.names()), gone)
+            self.assertEqual(self.lib.undo()["batch"], len(gone))
+            self.assertEqual(self.names(), before)
+
+    def test_refused(self):
+        (self.root / "link.zip").symlink_to(self.root / "one.zip")
+        for bad in ("link.zip", "nope.zip", "../x.zip"):
+            with self.assertRaises(SwipeError):
+                self.lib.trash(bad)
+        with self.assertRaises(SwipeError):  # 整理模式的刪除只收圖片和影片
+            self.lib.decide("one.zip", "trash")
+        self.assertTrue((self.root / "one.zip").exists())
 
 
 class FolderTrashTest(unittest.TestCase):
@@ -284,7 +328,7 @@ class FolderTrashTest(unittest.TestCase):
         self.assertEqual([info[k] for k in ("files", "image", "video", "archive", "other", "kept")], [7, 2, 1, 2, 2, 1])
         with self.assertRaises(SwipeError):
             self.lib.trash_folder("d", 6)
-        self.assertEqual(self.lib.trash_folder("d", 7), {"count": 7, "failed": [], "left": False})
+        self.assertEqual(drain(self.lib.trash_folder("d", 7)), {"done": 7, "count": 7, "freed": 0, "failed": [], "left": False})
         self.assertFalse((self.root / "d").exists())
         self.assertEqual([f["path"] for f in self.lib.folders()], ["", "dd"])
         self.assertEqual([i["path"] for i in self.lib.listing()], ["dd/x.jpg", "keep.jpg"])
@@ -296,15 +340,15 @@ class FolderTrashTest(unittest.TestCase):
         self.assertEqual(self.lib.decision("d/b.jpg"), KEEP)
 
     def test_restore_one_by_one_and_purge(self):
-        self.lib.trash_folder("d", 7)
+        drain(self.lib.trash_folder("d", 7))
         self.lib.restore("d/z.zip")
         self.assertIn("d/z.zip", [i["path"] for i in self.lib.listing()])
-        self.assertEqual(self.lib.purge()["deleted"], 6)
+        self.assertEqual(drain(self.lib.purge())["count"], 6)
         self.assertEqual([i["path"] for i in self.lib.listing("d")], ["d/z.zip"])
 
     def test_hidden_files_stay_and_bad_folders_are_refused(self):
         (self.root / "d/.hidden").write_bytes(b"1")
-        self.assertTrue(self.lib.trash_folder("d", 7)["left"])
+        self.assertTrue(drain(self.lib.trash_folder("d", 7))["left"])
         self.assertTrue((self.root / "d/.hidden").exists())
         (self.root / "link").symlink_to(self.root / "dd")
         for bad in ("", "/", "..", "dd/..", ".swipe-trash", "nope", "link"):
